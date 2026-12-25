@@ -2,7 +2,6 @@ package codegen
 
 import (
 	"fmt"
-	"math"
 	"strings"
 
 	"google.golang.org/protobuf/reflect/protodesc"
@@ -45,14 +44,6 @@ func validateEditionsFile(fd protoreflect.FileDescriptor) error {
 		}
 	}
 
-	enums := fd.Enums()
-	for i := 0; i < enums.Len(); i++ {
-		enumDesc := enums.Get(i)
-		if enumDesc.IsClosed() {
-			return fmt.Errorf("%s: CLOSED enums are not supported in Editions", enumDesc.FullName())
-		}
-	}
-
 	// Editions 2023, 2024, and 2026 all default to utf8_validation = VERIFY.
 	fileUTF8 := mergeUTF8Validation(descriptorpb.FeatureSet_VERIFY, fileFeatures(fd))
 
@@ -78,14 +69,6 @@ func validateEditionsMessage(md protoreflect.MessageDescriptor, parentUTF8 descr
 		}
 	}
 
-	enums := md.Enums()
-	for i := 0; i < enums.Len(); i++ {
-		enumDesc := enums.Get(i)
-		if enumDesc.IsClosed() {
-			return fmt.Errorf("%s: CLOSED enums are not supported in Editions", enumDesc.FullName())
-		}
-	}
-
 	msgUTF8 := mergeUTF8Validation(parentUTF8, messageFeatures(md))
 
 	fds := md.Fields()
@@ -93,9 +76,6 @@ func validateEditionsMessage(md protoreflect.MessageDescriptor, parentUTF8 descr
 		f := fds.Get(i)
 		if f.Cardinality() == protoreflect.Required {
 			return fmt.Errorf("%s: field_presence = LEGACY_REQUIRED is not supported in Editions", f.FullName())
-		}
-		if f.Kind() == protoreflect.EnumKind && f.Enum() != nil && f.Enum().IsClosed() {
-			return fmt.Errorf("%s: CLOSED enum %s is not supported in Editions", f.FullName(), f.Enum().FullName())
 		}
 
 		fieldUTF8 := msgUTF8
@@ -107,9 +87,6 @@ func validateEditionsMessage(md protoreflect.MessageDescriptor, parentUTF8 descr
 		if f.Kind() == protoreflect.StringKind && fieldUTF8 == descriptorpb.FeatureSet_NONE {
 			return fmt.Errorf("%s: utf8_validation = NONE is not supported in Editions", f.FullName())
 		}
-		if f.HasDefault() && !isZeroDefault(f) {
-			return fmt.Errorf("%s: non-zero default value is not supported in Editions", f.FullName())
-		}
 
 		if f.IsMap() {
 			entry := f.Message()
@@ -117,9 +94,6 @@ func validateEditionsMessage(md protoreflect.MessageDescriptor, parentUTF8 descr
 			for _, ef := range []protoreflect.FieldDescriptor{f.MapKey(), f.MapValue()} {
 				if ef == nil {
 					continue
-				}
-				if ef.Kind() == protoreflect.EnumKind && ef.Enum() != nil && ef.Enum().IsClosed() {
-					return fmt.Errorf("%s: CLOSED enum %s is not supported in Editions", f.FullName(), ef.Enum().FullName())
 				}
 				efUTF8 := mergeUTF8Validation(entryUTF8, fieldFeatures(ef))
 				if ef.Kind() == protoreflect.StringKind && efUTF8 == descriptorpb.FeatureSet_NONE {
@@ -193,30 +167,4 @@ func mergeUTF8Validation(
 		return *fs.Utf8Validation
 	}
 	return parent
-}
-
-func isZeroDefault(fd protoreflect.FieldDescriptor) bool {
-	v := fd.Default()
-	switch fd.Kind() {
-	case protoreflect.BoolKind:
-		return !v.Bool()
-	case protoreflect.Int32Kind, protoreflect.Sint32Kind, protoreflect.Sfixed32Kind,
-		protoreflect.Int64Kind, protoreflect.Sint64Kind, protoreflect.Sfixed64Kind:
-		return v.Int() == 0
-	case protoreflect.Uint32Kind, protoreflect.Fixed32Kind,
-		protoreflect.Uint64Kind, protoreflect.Fixed64Kind:
-		return v.Uint() == 0
-	case protoreflect.FloatKind:
-		return math.Float32bits(float32(v.Float())) == 0
-	case protoreflect.DoubleKind:
-		return math.Float64bits(v.Float()) == 0
-	case protoreflect.StringKind:
-		return v.String() == ""
-	case protoreflect.BytesKind:
-		return len(v.Bytes()) == 0
-	case protoreflect.EnumKind:
-		return v.Enum() == 0
-	default:
-		return false
-	}
 }

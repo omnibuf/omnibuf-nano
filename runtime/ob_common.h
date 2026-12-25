@@ -66,6 +66,7 @@ typedef struct {
     } while (0)
 
 typedef struct ob_msgdesc ob_msgdesc_t;
+typedef void (*ob_init_fn_t)(void *dst_struct);
 
 typedef struct {
     uint16_t tag;               /* Protobuf field number */
@@ -82,7 +83,19 @@ struct ob_msgdesc {
     const ob_field_t *fields;   /* Sorted by tag ascending */
     uint16_t field_count;
     uint16_t struct_size;
+    ob_init_fn_t init_defaults; /* Optional callback to apply non-zero defaults (NULL if all-zero) */
 };
+
+/* Initialize or reset a message struct to its declared default values. */
+static inline void ob_msg_init(const ob_msgdesc_t *desc, void *dst_struct) {
+    if (desc == NULL || dst_struct == NULL) {
+        return;
+    }
+    memset(dst_struct, 0, desc->struct_size);
+    if (desc->init_defaults != NULL) {
+        desc->init_defaults(dst_struct);
+    }
+}
 
 typedef struct ob_ostream ob_ostream_t;
 typedef struct ob_istream ob_istream_t;

@@ -417,7 +417,7 @@ static bool decode_array_field(ob_istream_t *stream, const ob_field_t *field,
         for (uint16_t i = 0; i < field->array_size; i++) {
             uint8_t *elem_ptr = arr_ptr + ((size_t)i * stride);
             if (field->wire_type == OB_WIRE_SUBMSG) {
-                memset(elem_ptr, 0, stride);
+                ob_msg_init(field->submsg, elem_ptr);
             }
             if (!decode_payload(&sub, field, elem_ptr, depth + 1u)) {
                 stream->errmsg = sub.errmsg;
@@ -433,7 +433,7 @@ static bool decode_array_field(ob_istream_t *stream, const ob_field_t *field,
         for (uint64_t i = 0; i < count; i++) {
             uint8_t *elem_ptr = arr_ptr + ((size_t)(existing + i) * stride);
             if (field->wire_type == OB_WIRE_SUBMSG) {
-                memset(elem_ptr, 0, stride);
+                ob_msg_init(field->submsg, elem_ptr);
             }
             if (!decode_payload(&sub, field, elem_ptr, depth + 1u)) {
                 stream->errmsg = sub.errmsg;
@@ -494,6 +494,14 @@ static void zero_field_value(const ob_field_t *field, void *ptr) {
         memset(ptr, 0, OB_BYTES_STRIDE(field->data_size));
     } else {
         memset(ptr, 0, field->data_size);
+    }
+}
+
+static void init_field_value(const ob_field_t *field, void *ptr) {
+    if (field->wire_type == OB_WIRE_SUBMSG && field->submsg != NULL) {
+        ob_msg_init(field->submsg, ptr);
+    } else {
+        zero_field_value(field, ptr);
     }
 }
 
@@ -738,9 +746,13 @@ static bool decode_map_field(ob_istream_t *stream, const ob_field_t *field,
             }
             if (target != NULL) {
                 memset(slot, 0, stride);
-                zero_field_value(vfield, target + vfield->data_offset);
+                init_field_value(vfield, target + vfield->data_offset);
             } else {
                 target = slot;
+                if (vfield->wire_type == OB_WIRE_SUBMSG && vfield->submsg != NULL &&
+                    vfield->submsg->init_defaults != NULL) {
+                    vfield->submsg->init_defaults(target + vfield->data_offset);
+                }
                 is_new = true;
             }
         } else {
@@ -755,7 +767,7 @@ static bool decode_map_field(ob_istream_t *stream, const ob_field_t *field,
                 OB_RETURN_ERROR(stream, "map count exceeds max_count");
             }
             target = arr_ptr + ((size_t)match_idx * stride);
-            zero_field_value(vfield, target + vfield->data_offset);
+            init_field_value(vfield, target + vfield->data_offset);
         }
 
         if (!decode_payload(&sub, vfield, target + vfield->data_offset, depth + 1u)) {
@@ -904,11 +916,16 @@ static bool decode_msg_depth(ob_istream_t *stream, const ob_msgdesc_t *desc,
             uint16_t prev_which = 0;
             memcpy(&prev_which, base + field->size_offset, sizeof(prev_which));
             if (prev_which != field->tag) {
-                zero_field_value(field, dst_ptr);
+                init_field_value(field, dst_ptr);
             }
             uint16_t tag16 = field->tag;
             memcpy(base + field->size_offset, &tag16, sizeof(tag16));
         } else if ((field->flags & OB_FLAG_OPTIONAL) != 0u) {
+            bool prev_has = false;
+            memcpy(&prev_has, base + field->size_offset, sizeof(prev_has));
+            if (!prev_has && field->wire_type == OB_WIRE_SUBMSG && field->submsg != NULL) {
+                ob_msg_init(field->submsg, dst_ptr);
+            }
             bool has_val = true;
             memcpy(base + field->size_offset, &has_val, sizeof(has_val));
         }
@@ -951,6 +968,6 @@ bool ob_decode(ob_istream_t *stream, const ob_msgdesc_t *desc, void *dst_struct)
         }
         return false;
     }
-    memset(dst_struct, 0, desc->struct_size);
+    ob_msg_init(desc, dst_struct);
     return decode_msg_depth(stream, desc, dst_struct, 0u);
 }

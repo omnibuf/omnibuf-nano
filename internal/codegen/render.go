@@ -19,6 +19,9 @@ func (g *fileGenerator) renderHeader(headerPath string) (string, error) {
 	fmt.Fprintf(&b, "#ifndef %s\n", guard)
 	fmt.Fprintf(&b, "#define %s\n\n", guard)
 	fmt.Fprintf(&b, "#include \"ob_common.h\"\n")
+	if g.needsMathHeader() {
+		fmt.Fprintf(&b, "#include <math.h>\n")
+	}
 
 	imports := g.fd.Imports()
 	for i := 0; i < imports.Len(); i++ {
@@ -45,7 +48,7 @@ func (g *fileGenerator) renderHeader(headerPath string) (string, error) {
 			if i == vals.Len()-1 {
 				comma = ""
 			}
-			fmt.Fprintf(&b, "    %s_%s = %d%s\n", eName, ev.Name(), ev.Number(), comma)
+			fmt.Fprintf(&b, "    %s_%s = %s%s\n", eName, ev.Name(), cEnumConstLiteral(int32(ev.Number())), comma)
 		}
 		fmt.Fprintf(&b, "};\n\n")
 	}
@@ -106,12 +109,137 @@ func (g *fileGenerator) renderHeader(headerPath string) (string, error) {
 			fmt.Fprintf(&b, "#define %s_%s_tag %du\n", rm.cName, rf.cName, rf.tag)
 		}
 		fmt.Fprintf(&b, "#define %s_init_zero {0}\n", rm.cName)
+		fmt.Fprintf(&b, "#define %s_init_default %s\n", rm.cName, renderInitDefaultMacro(rm))
 		fmt.Fprintf(&b, "extern const ob_msgdesc_t %s_msg;\n\n", rm.cName)
+
+		// Init / reset helpers
+		fmt.Fprintf(&b, "static inline void %s_init(%s *ob_msg) {\n", rm.cName, rm.cName)
+		fmt.Fprintf(&b, "    ob_msg_init(&%s_msg, ob_msg);\n", rm.cName)
+		fmt.Fprintf(&b, "}\n")
+		fmt.Fprintf(&b, "static inline void %s_reset(%s *ob_msg) {\n", rm.cName, rm.cName)
+		fmt.Fprintf(&b, "    ob_msg_init(&%s_msg, ob_msg);\n", rm.cName)
+		fmt.Fprintf(&b, "}\n")
+
+		// Scalar & enum getters resolving absent explicit/oneof fields to declared defaults.
+		if !rm.isMap {
+			for _, rf := range rm.fields {
+				renderFieldGetter(&b, rm, rf)
+			}
+		}
+		fmt.Fprintf(&b, "\n")
 	}
 
 	fmt.Fprintf(&b, "#ifdef __cplusplus\n}\n#endif\n\n")
 	fmt.Fprintf(&b, "#endif /* %s */\n", guard)
 	return b.String(), nil
+}
+
+func renderInitDefaultMacro(rm *resolvedMessage) string {
+	if rm.isMap || !messageHasNonZeroDefaults(rm.desc) {
+		return "{0}"
+	}
+	var parts []string
+	for _, rf := range rm.fields {
+		expr, ok := cFieldInitExpr(rf)
+		if !ok {
+			continue
+		}
+		parts = append(parts, fmt.Sprintf(".%s = %s", rf.cName, expr))
+	}
+	if len(parts) == 0 {
+		return "{0}"
+	}
+	return "{ " + strings.Join(parts, ", ") + " }"
+}
+
+func renderFieldGetter(b *bytes.Buffer, rm *resolvedMessage, rf *resolvedField) {
+	if rf.desc.IsMap() || rf.desc.IsList() || isMessageField(rf.desc) {
+		return
+	}
+
+	var cond string
+	var valExpr string
+	if rf.oneof != nil {
+		cond = fmt.Sprintf("ob_msg->which_%s == %s_%s_tag", rf.oneof.cName, rm.cName, rf.cName)
+		valExpr = fmt.Sprintf("ob_msg->%s.%s", rf.oneof.cName, rf.cName)
+	} else {
+		valExpr = fmt.Sprintf("ob_msg->%s", rf.cName)
+		if slices.Contains(rf.flags, "OB_FLAG_OPTIONAL") {
+			cond = fmt.Sprintf("ob_msg->has_%s", rf.cName)
+		}
+	}
+
+	switch rf.desc.Kind() {
+	case protoreflect.StringKind:
+		defStr := ""
+		if rf.desc.HasDefault() {
+			defStr = rf.desc.Default().String()
+		}
+		fmt.Fprintf(b, "static inline const char *%s_get_%s(const %s *ob_msg) {\n", rm.cName, rf.cName, rm.cName)
+		if cond != "" {
+			fmt.Fprintf(b, "    return (%s) ? %s : %s;\n", cond, valExpr, cStringLiteral(defStr))
+		} else {
+			fmt.Fprintf(b, "    return %s;\n", valExpr)
+		}
+		fmt.Fprintf(b, "}\n")
+
+	case protoreflect.BytesKind:
+		var defBytes []byte
+		if rf.desc.HasDefault() {
+			defBytes = rf.desc.Default().Bytes()
+		}
+		fmt.Fprintf(b, "static inline const uint8_t *%s_get_%s(const %s *ob_msg, uint16_t *ob_len) {\n", rm.cName, rf.cName, rm.cName)
+		if rf.opts.FixedLength {
+			if cond != "" {
+				if len(defBytes) > 0 {
+					fmt.Fprintf(b, "    static const uint8_t ob_def[%du] = { %s };\n", rf.opts.MaxSize, cByteArrayElements(defBytes))
+				} else {
+					fmt.Fprintf(b, "    static const uint8_t ob_def[%du] = { 0u };\n", rf.opts.MaxSize)
+				}
+				fmt.Fprintf(b, "    if (ob_len != NULL) {\n        *ob_len = %du;\n    }\n", rf.opts.MaxSize)
+				fmt.Fprintf(b, "    return (%s) ? %s : ob_def;\n", cond, valExpr)
+			} else {
+				fmt.Fprintf(b, "    if (ob_len != NULL) {\n        *ob_len = %du;\n    }\n", rf.opts.MaxSize)
+				fmt.Fprintf(b, "    return %s;\n", valExpr)
+			}
+		} else {
+			if cond != "" {
+				if len(defBytes) > 0 {
+					fmt.Fprintf(b, "    static const uint8_t ob_def[%du] = { %s };\n", len(defBytes), cByteArrayElements(defBytes))
+				} else {
+					fmt.Fprintf(b, "    static const uint8_t ob_empty[1u] = { 0u };\n")
+				}
+				fmt.Fprintf(b, "    if (%s) {\n", cond)
+				fmt.Fprintf(b, "        if (ob_len != NULL) {\n            *ob_len = %s.size;\n        }\n", valExpr)
+				fmt.Fprintf(b, "        return %s.bytes;\n", valExpr)
+				fmt.Fprintf(b, "    }\n")
+				if len(defBytes) > 0 {
+					fmt.Fprintf(b, "    if (ob_len != NULL) {\n        *ob_len = %du;\n    }\n", len(defBytes))
+					fmt.Fprintf(b, "    return ob_def;\n")
+				} else {
+					fmt.Fprintf(b, "    if (ob_len != NULL) {\n        *ob_len = 0u;\n    }\n")
+					fmt.Fprintf(b, "    return ob_empty;\n")
+				}
+			} else {
+				fmt.Fprintf(b, "    if (ob_len != NULL) {\n        *ob_len = %s.size;\n    }\n", valExpr)
+				fmt.Fprintf(b, "    return %s.bytes;\n", valExpr)
+			}
+		}
+		fmt.Fprintf(b, "}\n")
+
+	default:
+		retType := scalarCType(rf.desc.Kind())
+		if rf.desc.Kind() == protoreflect.EnumKind {
+			retType = cTypeName(rf.desc.Enum().FullName())
+		}
+		fmt.Fprintf(b, "static inline %s %s_get_%s(const %s *ob_msg) {\n", retType, rm.cName, rf.cName, rm.cName)
+		if cond != "" {
+			fmt.Fprintf(b, "    return (%s) ? %s : %s;\n", cond, valExpr, cScalarDefaultExpr(rf.desc))
+		} else {
+			fmt.Fprintf(b, "    return %s;\n", valExpr)
+		}
+		fmt.Fprintf(b, "}\n")
+	}
 }
 
 func (g *fileGenerator) renderSource(headerPath string) (string, error) {
@@ -122,6 +250,50 @@ func (g *fileGenerator) renderSource(headerPath string) (string, error) {
 
 	for _, rm := range g.messages {
 		fmt.Fprintf(&b, "typedef char _ob_check_%s_size[(sizeof(%s) <= 65535u) ? 1 : -1];\n", rm.cName, rm.cName)
+
+		initFnName := "NULL"
+		if !rm.isMap && messageHasNonZeroDefaults(rm.desc) {
+			initFnName = rm.cName + "_init_defaults"
+			fmt.Fprintf(&b, "static void %s(void *ob_dst) {\n", initFnName)
+			fmt.Fprintf(&b, "    %s *ob_msg = (%s *)ob_dst;\n", rm.cName, rm.cName)
+			for _, rf := range rm.fields {
+				if rf.oneof != nil || rf.desc.IsList() || rf.desc.IsMap() {
+					continue
+				}
+				if isMessageField(rf.desc) {
+					if messageHasNonZeroDefaults(rf.desc.Message()) {
+						subCName := cTypeName(rf.desc.Message().FullName())
+						fmt.Fprintf(&b, "    if (%s_msg.init_defaults != NULL) {\n", subCName)
+						fmt.Fprintf(&b, "        %s_msg.init_defaults(&ob_msg->%s);\n", subCName, rf.cName)
+						fmt.Fprintf(&b, "    }\n")
+					}
+					continue
+				}
+				if !fieldHasNonZeroDefault(rf.desc) {
+					continue
+				}
+				switch rf.desc.Kind() {
+				case protoreflect.StringKind:
+					defStr := rf.desc.Default().String()
+					fmt.Fprintf(&b, "    memcpy(ob_msg->%s, %s, %du);\n", rf.cName, cStringLiteral(defStr), len(defStr)+1)
+				case protoreflect.BytesKind:
+					raw := rf.desc.Default().Bytes()
+					fmt.Fprintf(&b, "    {\n")
+					fmt.Fprintf(&b, "        static const uint8_t ob_def[%du] = { %s };\n", len(raw), cByteArrayElements(raw))
+					if rf.opts.FixedLength {
+						fmt.Fprintf(&b, "        memcpy(ob_msg->%s, ob_def, %du);\n", rf.cName, len(raw))
+					} else {
+						fmt.Fprintf(&b, "        ob_msg->%s.size = %du;\n", rf.cName, len(raw))
+						fmt.Fprintf(&b, "        memcpy(ob_msg->%s.bytes, ob_def, %du);\n", rf.cName, len(raw))
+					}
+					fmt.Fprintf(&b, "    }\n")
+				default:
+					fmt.Fprintf(&b, "    ob_msg->%s = %s;\n", rf.cName, cScalarDefaultExpr(rf.desc))
+				}
+			}
+			fmt.Fprintf(&b, "}\n\n")
+		}
+
 		if len(rm.fields) > 0 {
 			fmt.Fprintf(&b, "static const ob_field_t %s_fields[%d] = {\n", rm.cName, len(rm.fields))
 			for i, rf := range rm.fields {
@@ -172,13 +344,15 @@ func (g *fileGenerator) renderSource(headerPath string) (string, error) {
 			fmt.Fprintf(&b, "const ob_msgdesc_t %s_msg = {\n", rm.cName)
 			fmt.Fprintf(&b, "    %s_fields,\n", rm.cName)
 			fmt.Fprintf(&b, "    %du,\n", len(rm.fields))
-			fmt.Fprintf(&b, "    (uint16_t)sizeof(%s)\n", rm.cName)
+			fmt.Fprintf(&b, "    (uint16_t)sizeof(%s),\n", rm.cName)
+			fmt.Fprintf(&b, "    %s\n", initFnName)
 			fmt.Fprintf(&b, "};\n\n")
 		} else {
 			fmt.Fprintf(&b, "const ob_msgdesc_t %s_msg = {\n", rm.cName)
 			fmt.Fprintf(&b, "    NULL,\n")
 			fmt.Fprintf(&b, "    0u,\n")
-			fmt.Fprintf(&b, "    (uint16_t)sizeof(%s)\n", rm.cName)
+			fmt.Fprintf(&b, "    (uint16_t)sizeof(%s),\n", rm.cName)
+			fmt.Fprintf(&b, "    %s\n", initFnName)
 			fmt.Fprintf(&b, "};\n\n")
 		}
 	}

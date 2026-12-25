@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/omnibuf/omnibuf-nano/internal/options"
 	"google.golang.org/protobuf/reflect/protoreflect"
@@ -192,6 +193,30 @@ func (g *fileGenerator) buildMessage(md protoreflect.MessageDescriptor, mapParen
 			rf.wireType = wt
 			if (fd.Kind() == protoreflect.StringKind || fd.Kind() == protoreflect.BytesKind) && fopts.MaxSize == 0 {
 				return nil, fmt.Errorf("%s: %s field requires max_size option", fd.FullName(), fd.Kind())
+			}
+			if fd.HasDefault() {
+				switch fd.Kind() {
+				case protoreflect.StringKind:
+					defStr := fd.Default().String()
+					if !utf8.ValidString(defStr) {
+						return nil, fmt.Errorf("%s: string default value is not valid UTF-8", fd.FullName())
+					}
+					if strings.IndexByte(defStr, 0) >= 0 {
+						return nil, fmt.Errorf("%s: string default value contains embedded NUL byte", fd.FullName())
+					}
+					if uint32(len(defStr)) >= fopts.MaxSize {
+						return nil, fmt.Errorf("%s: string default length %d requires max_size >= %d", fd.FullName(), len(defStr), len(defStr)+1)
+					}
+				case protoreflect.BytesKind:
+					defBytes := fd.Default().Bytes()
+					if fopts.FixedLength {
+						if len(defBytes) > 0 && uint32(len(defBytes)) != fopts.MaxSize {
+							return nil, fmt.Errorf("%s: fixed_length bytes default length %d must match max_size %d", fd.FullName(), len(defBytes), fopts.MaxSize)
+						}
+					} else if uint32(len(defBytes)) > fopts.MaxSize {
+						return nil, fmt.Errorf("%s: bytes default length %d exceeds max_size %d", fd.FullName(), len(defBytes), fopts.MaxSize)
+					}
+				}
 			}
 			switch {
 			case rf.oneof != nil:

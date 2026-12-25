@@ -33,6 +33,11 @@ func buildNanoPlugin(t *testing.T) string {
 
 func runProtocPlugin(t *testing.T, pluginBin string, protoFiles map[string]string, target string) string {
 	t.Helper()
+	return runProtocPluginMulti(t, pluginBin, protoFiles, []string{target})
+}
+
+func runProtocPluginMulti(t *testing.T, pluginBin string, protoFiles map[string]string, targets []string) string {
+	t.Helper()
 	dir := t.TempDir()
 	outDir := filepath.Join(dir, "out")
 	if err := os.MkdirAll(outDir, 0o755); err != nil {
@@ -51,21 +56,29 @@ func runProtocPlugin(t *testing.T, pluginBin string, protoFiles map[string]strin
 	if err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command("protoc",
+	args := []string{
 		"-I", dir,
 		"-I", protoDir,
-		"--plugin=protoc-gen-omnibuf-nano="+pluginBin,
-		"--omnibuf-nano_out="+outDir,
-		"--omnibuf-nano_opt=options_path="+dir,
-		filepath.Join(dir, target),
-	)
+		"--plugin=protoc-gen-omnibuf-nano=" + pluginBin,
+		"--omnibuf-nano_out=" + outDir,
+		"--omnibuf-nano_opt=options_path=" + dir,
+	}
+	for _, tgt := range targets {
+		args = append(args, filepath.Join(dir, tgt))
+	}
+	cmd := exec.Command("protoc", args...)
 	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("protoc plugin failed for %s: %v\n%s", target, err, string(out))
+		t.Fatalf("protoc plugin failed for %v: %v\n%s", targets, err, string(out))
 	}
 	return outDir
 }
 
 func compileAndRunC99(t *testing.T, genDir, genSource, driverName, driverSrc string) {
+	t.Helper()
+	compileAndRunC99Multi(t, genDir, []string{genSource}, driverName, driverSrc)
+}
+
+func compileAndRunC99Multi(t *testing.T, genDir string, genSources []string, driverName, driverSrc string) {
 	t.Helper()
 	runtimeDir, err := filepath.Abs("../../runtime")
 	if err != nil {
@@ -76,22 +89,28 @@ func compileAndRunC99(t *testing.T, genDir, genSource, driverName, driverSrc str
 		t.Fatal(err)
 	}
 
+	var genPaths []string
+	for _, gs := range genSources {
+		genPaths = append(genPaths, filepath.Join(genDir, gs))
+	}
+
 	// Verify strict C99 syntax check under -fshort-enums.
-	shortEnumCmd := exec.Command("cc",
+	shortEnumArgs := []string{
 		"-fsyntax-only",
 		"-Wall", "-Wextra", "-Werror", "-std=c99", "-pedantic", "-fshort-enums",
 		"-I", runtimeDir,
 		"-I", genDir,
-		filepath.Join(genDir, genSource),
-		driverPath,
-	)
+	}
+	shortEnumArgs = append(shortEnumArgs, genPaths...)
+	shortEnumArgs = append(shortEnumArgs, driverPath)
+	shortEnumCmd := exec.Command("cc", shortEnumArgs...)
 	if out, err := shortEnumCmd.CombinedOutput(); err != nil {
 		t.Fatalf("C99 -fshort-enums compile failed: %v\n%s", err, string(out))
 	}
 
 	// Compile and link with ASan + UBSan and strict C99 warning flags.
 	binPath := filepath.Join(genDir, "run_test")
-	cc := exec.Command("cc",
+	ccArgs := []string{
 		"-Wall", "-Wextra", "-Werror", "-std=c99", "-pedantic",
 		"-Wshadow", "-Wundef", "-Wcast-align", "-Wstrict-aliasing=2", "-Wdouble-promotion",
 		"-fsanitize=address,undefined",
@@ -100,10 +119,10 @@ func compileAndRunC99(t *testing.T, genDir, genSource, driverName, driverSrc str
 		filepath.Join(runtimeDir, "ob_varint.c"),
 		filepath.Join(runtimeDir, "ob_encode.c"),
 		filepath.Join(runtimeDir, "ob_decode.c"),
-		filepath.Join(genDir, genSource),
-		driverPath,
-		"-o", binPath,
-	)
+	}
+	ccArgs = append(ccArgs, genPaths...)
+	ccArgs = append(ccArgs, driverPath, "-o", binPath)
+	cc := exec.Command("cc", ccArgs...)
 	if out, err := cc.CombinedOutput(); err != nil {
 		t.Fatalf("C99 compile failed: %v\n%s", err, string(out))
 	}
@@ -739,36 +758,32 @@ func TestEditionsValidationErrors(t *testing.T) {
 				"c.proto": `edition = "2023"; option features.enum_type = CLOSED; enum E { E_ZERO = 0; } message M { E e = 1; }`,
 			},
 			target:    "c.proto",
-			wantSub:   "CLOSED",
-			expectErr: true,
+			expectErr: false,
 		},
 		{
 			name: "closed_enum_level_unused",
 			files: map[string]string{
-				"c.proto": `edition = "2023"; enum E { option features.enum_type = CLOSED; E_ZERO = 0; } message M { int32 x = 1; }`,
+				"c.proto": `edition = "2023"; enum E { option features.enum_type = CLOSED; E_ONE = 1; } message M { int32 x = 1; }`,
 			},
 			target:    "c.proto",
-			wantSub:   "CLOSED",
-			expectErr: true,
+			expectErr: false,
 		},
 		{
 			name: "closed_enum_nested",
 			files: map[string]string{
-				"c.proto": `edition = "2024"; message M { enum Nested { option features.enum_type = CLOSED; N_ZERO = 0; } Nested n = 1; }`,
+				"c.proto": `edition = "2024"; message M { enum Nested { option features.enum_type = CLOSED; N_TEN = 10; } Nested n = 1; }`,
 			},
 			target:    "c.proto",
-			wantSub:   "CLOSED",
-			expectErr: true,
+			expectErr: false,
 		},
 		{
 			name: "closed_enum_cross_file_proto2",
 			files: map[string]string{
-				"p2.proto": `syntax = "proto2"; package p2; enum LegacyClosed { ZERO = 0; ONE = 1; }`,
+				"p2.proto": `syntax = "proto2"; package p2; enum LegacyClosed { ONE = 1; TWO = 2; }`,
 				"c.proto":  `edition = "2024"; import "p2.proto"; message M { p2.LegacyClosed e = 1; }`,
 			},
 			target:    "c.proto",
-			wantSub:   "CLOSED",
-			expectErr: true,
+			expectErr: false,
 		},
 		{
 			name: "closed_enum_cross_file_map_value",
@@ -778,8 +793,7 @@ func TestEditionsValidationErrors(t *testing.T) {
 			},
 			target:    "c.proto",
 			sidecar:   "M.m max_count:4\n",
-			wantSub:   "CLOSED",
-			expectErr: true,
+			expectErr: false,
 		},
 		{
 			name: "legacy_required_rejected",
@@ -875,8 +889,7 @@ func TestEditionsValidationErrors(t *testing.T) {
 				"c.proto": `edition = "2023"; message M { int32 x = 1 [default = 42]; }`,
 			},
 			target:    "c.proto",
-			wantSub:   "non-zero default",
-			expectErr: true,
+			expectErr: false,
 		},
 		{
 			name: "nonzero_default_bool",
@@ -884,8 +897,7 @@ func TestEditionsValidationErrors(t *testing.T) {
 				"c.proto": `edition = "2023"; message M { bool b = 1 [default = true]; }`,
 			},
 			target:    "c.proto",
-			wantSub:   "non-zero default",
-			expectErr: true,
+			expectErr: false,
 		},
 		{
 			name: "nonzero_default_float",
@@ -893,8 +905,7 @@ func TestEditionsValidationErrors(t *testing.T) {
 				"c.proto": `edition = "2023"; message M { float f = 1 [default = 1.5]; }`,
 			},
 			target:    "c.proto",
-			wantSub:   "non-zero default",
-			expectErr: true,
+			expectErr: false,
 		},
 		{
 			name: "nonzero_default_neg_zero_float",
@@ -902,8 +913,7 @@ func TestEditionsValidationErrors(t *testing.T) {
 				"c.proto": `edition = "2023"; message M { float f = 1 [default = -0.0]; }`,
 			},
 			target:    "c.proto",
-			wantSub:   "non-zero default",
-			expectErr: true,
+			expectErr: false,
 		},
 		{
 			name: "nonzero_default_string",
@@ -912,8 +922,7 @@ func TestEditionsValidationErrors(t *testing.T) {
 			},
 			target:    "c.proto",
 			sidecar:   "M.s max_size:16\n",
-			wantSub:   "non-zero default",
-			expectErr: true,
+			expectErr: false,
 		},
 		{
 			name: "nonzero_default_bytes",
@@ -922,8 +931,7 @@ func TestEditionsValidationErrors(t *testing.T) {
 			},
 			target:    "c.proto",
 			sidecar:   "M.b max_size:16\n",
-			wantSub:   "non-zero default",
-			expectErr: true,
+			expectErr: false,
 		},
 		{
 			name: "nonzero_default_enum",
@@ -931,7 +939,46 @@ func TestEditionsValidationErrors(t *testing.T) {
 				"c.proto": `edition = "2023"; enum E { E_ZERO = 0; E_ONE = 1; } message M { E e = 1 [default = E_ONE]; }`,
 			},
 			target:    "c.proto",
-			wantSub:   "non-zero default",
+			expectErr: false,
+		},
+		{
+			name: "string_default_exceeds_max_size",
+			files: map[string]string{
+				"c.proto": `edition = "2023"; message M { string s = 1 [default = "abcd"]; }`,
+			},
+			target:    "c.proto",
+			sidecar:   "M.s max_size:4\n",
+			wantSub:   "string default length 4 requires max_size >= 5",
+			expectErr: true,
+		},
+		{
+			name: "string_default_embedded_nul_rejected",
+			files: map[string]string{
+				"c.proto": `edition = "2023"; message M { string s = 1 [default = "a\x00b"]; }`,
+			},
+			target:    "c.proto",
+			sidecar:   "M.s max_size:16\n",
+			wantSub:   "embedded NUL",
+			expectErr: true,
+		},
+		{
+			name: "bytes_default_exceeds_max_size",
+			files: map[string]string{
+				"c.proto": `edition = "2023"; message M { bytes b = 1 [default = "\x01\x02\x03\x04\x05"]; }`,
+			},
+			target:    "c.proto",
+			sidecar:   "M.b max_size:4\n",
+			wantSub:   "bytes default length 5 exceeds max_size 4",
+			expectErr: true,
+		},
+		{
+			name: "fixed_length_bytes_default_mismatch",
+			files: map[string]string{
+				"c.proto": `edition = "2023"; message M { bytes b = 1 [default = "\x01\x02"]; }`,
+			},
+			target:    "c.proto",
+			sidecar:   "M.b max_size:4 fixed_length:true\n",
+			wantSub:   "fixed_length bytes default length 2 must match max_size 4",
 			expectErr: true,
 		},
 		{
@@ -1092,4 +1139,544 @@ func TestEditionsUTF8InheritanceDescriptorLevels(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestEditionsClosedEnumsAndNonZeroDefaults_E2E_C99(t *testing.T) {
+	pluginBin := buildNanoPlugin(t)
+
+	t.Run("ClosedEnums_LocalNestedImportedRepeatedMap_Runtime", func(t *testing.T) {
+		p2Dep := `
+syntax = "proto2";
+package dep_p2;
+
+enum LegacyColor {
+  LEGACY_RED = 5;
+  LEGACY_GREEN = 6;
+  LEGACY_ZERO = 0;
+}
+
+enum LegacyMapCode {
+  LEGACY_MAP_ZERO = 0;
+  LEGACY_MAP_ONE = 1;
+}
+`
+		edDep := `
+edition = "2024";
+package dep_ed;
+
+option features.enum_type = CLOSED;
+
+export enum Priority {
+  PRIORITY_HIGH = -10;
+  PRIORITY_LOW = 2;
+  PRIORITY_MIN = -2147483648;
+}
+
+export message DepBox {
+  Priority prio = 1;
+}
+`
+		mainProto := `
+edition = "2026";
+package cltest;
+
+import "dep_p2.proto";
+import "dep_ed.proto";
+import option "omnibuf/nano/v1/options.proto";
+
+option features.default_symbol_visibility = STRICT;
+
+export enum LocalClosed {
+  option features.enum_type = CLOSED;
+  LOCAL_START = 10;
+  LOCAL_SECOND = 20;
+  LOCAL_ZERO = 0;
+}
+
+export message Holder {
+  local enum NestedClosed {
+    option features.enum_type = CLOSED;
+    NESTED_FIRST = -3;
+    NESTED_ALT = 9;
+  }
+
+  LocalClosed local_default_first = 1;
+  LocalClosed local_explicit_zero = 2 [default = LOCAL_ZERO];
+  LocalClosed local_explicit_second = 3 [default = LOCAL_SECOND];
+  NestedClosed nested_field = 4;
+  dep_p2.LegacyColor imported_p2 = 5;
+  dep_ed.Priority imported_ed = 6;
+  dep_ed.DepBox imported_msg = 7;
+
+  repeated LocalClosed rep_closed = 8 [(omnibuf.nano.v1.field).max_count = 6];
+  map<string, dep_p2.LegacyMapCode> map_closed = 9 [(omnibuf.nano.v1.field) = {max_count: 4, max_size: 16}];
+
+  oneof pick {
+    LocalClosed oneof_closed = 10;
+    dep_ed.Priority oneof_prio = 11 [default = PRIORITY_LOW];
+  }
+}
+`
+		files := map[string]string{
+			"dep_p2.proto": p2Dep,
+			"dep_ed.proto": edDep,
+			"main.proto":   mainProto,
+		}
+
+		outDir := runProtocPluginMulti(t, pluginBin, files, []string{"dep_p2.proto", "dep_ed.proto", "main.proto"})
+
+		driver := `
+#include <assert.h>
+#include <limits.h>
+#include <string.h>
+#include "ob_decode.h"
+#include "ob_encode.h"
+#include "main.ob.h"
+
+typedef char _chk_local_sz[(sizeof(cltest_LocalClosed) == 4u) ? 1 : -1];
+typedef char _chk_local_sg[(((cltest_LocalClosed)-1) < 0) ? 1 : -1];
+typedef char _chk_prio_sz[(sizeof(dep_ed_Priority) == 4u) ? 1 : -1];
+typedef char _chk_prio_sg[(((dep_ed_Priority)-1) < 0) ? 1 : -1];
+
+int main(void) {
+    /* 1. Zero-initialized struct getters resolve absent closed enums to first declared enumerator or explicit default. */
+    {
+        cltest_Holder z = cltest_Holder_init_zero;
+        assert(cltest_Holder_get_local_default_first(&z) == cltest_LocalClosed_LOCAL_START);
+        assert(cltest_Holder_get_local_explicit_zero(&z) == 0);
+        assert(cltest_Holder_get_local_explicit_second(&z) == cltest_LocalClosed_LOCAL_SECOND);
+        assert(cltest_Holder_get_nested_field(&z) == cltest_Holder_NestedClosed_NESTED_FIRST);
+        assert(cltest_Holder_get_imported_p2(&z) == dep_p2_LegacyColor_LEGACY_RED);
+        assert(cltest_Holder_get_imported_ed(&z) == dep_ed_Priority_PRIORITY_HIGH);
+        assert(cltest_Holder_get_oneof_closed(&z) == cltest_LocalClosed_LOCAL_START);
+        assert(cltest_Holder_get_oneof_prio(&z) == dep_ed_Priority_PRIORITY_LOW);
+    }
+
+    /* 2. init_default macro and _init() populate struct fields to closed-enum defaults and encode 0 bytes when absent. */
+    {
+        cltest_Holder d = cltest_Holder_init_default;
+        assert(!d.has_local_default_first && d.local_default_first == 10);
+        assert(!d.has_local_explicit_zero && d.local_explicit_zero == 0);
+        assert(!d.has_local_explicit_second && d.local_explicit_second == 20);
+        assert(!d.has_nested_field && d.nested_field == -3);
+        assert(!d.has_imported_p2 && d.imported_p2 == 5);
+        assert(!d.has_imported_ed && d.imported_ed == -10);
+        assert(!d.has_imported_msg && !d.imported_msg.has_prio && d.imported_msg.prio == -10);
+
+        uint8_t wire[128];
+        ob_ostream_t os = ob_ostream_from_buffer(wire, sizeof(wire));
+        assert(ob_encode(&os, &cltest_Holder_msg, &d));
+        assert(os.bytes_written == 0u);
+    }
+
+    /* 3. Round-trip known defaults, explicit zero, and unknown positive/negative/INT32_MIN numeric values. */
+    {
+        cltest_Holder src;
+        memset(&src, 0xAA, sizeof(src));
+        cltest_Holder_init(&src);
+
+        /* Present field equal to non-zero default must still emit. */
+        src.has_local_default_first = true;
+        src.local_default_first = cltest_LocalClosed_LOCAL_START;
+
+        /* Present explicit 0 overrides non-zero default on imported_p2. */
+        src.has_imported_p2 = true;
+        src.imported_p2 = 0;
+
+        /* Unknown negative & extreme values preserved via WireSint. */
+        src.has_nested_field = true;
+        src.nested_field = -7777;
+        src.has_imported_ed = true;
+        src.imported_ed = INT32_MIN;
+
+        /* Present imported submessage with absent field resolves to imported closed-enum default. */
+        src.has_imported_msg = true;
+
+        /* Repeated & map closed enums preserve unknown positive & negative values. */
+        src.rep_closed_count = 4u;
+        src.rep_closed[0] = 0;
+        src.rep_closed[1] = 10;
+        src.rep_closed[2] = -999;
+        src.rep_closed[3] = INT32_MIN;
+
+        src.map_closed_count = 2u;
+        strcpy(src.map_closed[0].key, "neg");
+        src.map_closed[0].value = -42;
+        strcpy(src.map_closed[1].key, "big");
+        src.map_closed[1].value = 123456;
+
+        src.which_pick = cltest_Holder_oneof_closed_tag;
+        src.pick.oneof_closed = -55;
+
+        uint8_t wire[512];
+        ob_ostream_t os = ob_ostream_from_buffer(wire, sizeof(wire));
+        assert(ob_encode(&os, &cltest_Holder_msg, &src));
+        assert(os.bytes_written > 0u);
+
+        cltest_Holder dec;
+        memset(&dec, 0x55, sizeof(dec));
+        ob_istream_t is = ob_istream_from_buffer(wire, os.bytes_written);
+        assert(ob_decode(&is, &cltest_Holder_msg, &dec));
+        assert(is.bytes_left == 0u);
+
+        assert(dec.has_local_default_first && dec.local_default_first == 10);
+        assert(!dec.has_local_explicit_zero && dec.local_explicit_zero == 0);
+        assert(!dec.has_local_explicit_second && dec.local_explicit_second == 20);
+        assert(dec.has_nested_field && dec.nested_field == -7777);
+        assert(dec.has_imported_p2 && dec.imported_p2 == 0);
+        assert(cltest_Holder_get_imported_p2(&dec) == 0);
+        assert(dec.has_imported_ed && dec.imported_ed == INT32_MIN);
+        assert(dec.has_imported_msg && !dec.imported_msg.has_prio && dec.imported_msg.prio == -10);
+        assert(dep_ed_DepBox_get_prio(&dec.imported_msg) == -10);
+
+        assert(dec.rep_closed_count == 4u);
+        assert(dec.rep_closed[0] == 0 && dec.rep_closed[1] == 10);
+        assert(dec.rep_closed[2] == -999 && dec.rep_closed[3] == INT32_MIN);
+
+        assert(dec.map_closed_count == 2u);
+        assert(strcmp(dec.map_closed[0].key, "neg") == 0 && dec.map_closed[0].value == -42);
+        assert(strcmp(dec.map_closed[1].key, "big") == 0 && dec.map_closed[1].value == 123456);
+
+        assert(dec.which_pick == cltest_Holder_oneof_closed_tag);
+        assert(cltest_Holder_get_oneof_closed(&dec) == -55);
+        assert(cltest_Holder_get_oneof_prio(&dec) == dep_ed_Priority_PRIORITY_LOW);
+
+        /* 4. Replace mode decode of empty buffer resets all absent closed enums back to first-enumerator defaults. */
+        is = ob_istream_from_buffer(wire, 0u);
+        assert(ob_decode(&is, &cltest_Holder_msg, &dec));
+        assert(!dec.has_local_default_first && dec.local_default_first == 10);
+        assert(!dec.has_nested_field && dec.nested_field == -3);
+        assert(!dec.has_imported_p2 && dec.imported_p2 == 5);
+        assert(!dec.has_imported_ed && dec.imported_ed == -10);
+        assert(!dec.has_imported_msg && !dec.imported_msg.has_prio && dec.imported_msg.prio == -10);
+        assert(dec.rep_closed_count == 0u && dec.map_closed_count == 0u && dec.which_pick == 0u);
+    }
+
+    return 0;
+}
+`
+		compileAndRunC99Multi(t, outDir, []string{"dep_p2.ob.c", "dep_ed.ob.c", "main.ob.c"}, "test_closed.c", driver)
+	})
+
+	t.Run("NonZeroDefaults_AllTypes_SpecialFloats_Escapes_InitResetDecodeGetters_Runtime", func(t *testing.T) {
+		protoSrc := `
+edition = "2023";
+package def23;
+
+import "omnibuf/nano/v1/options.proto";
+
+enum OpenMode {
+  OPEN_MODE_UNSPECIFIED = 0;
+  OPEN_MODE_FAST = 3;
+}
+
+enum ClosedMode {
+  option features.enum_type = CLOSED;
+  CLOSED_MODE_DEFAULT = 7;
+  CLOSED_MODE_ALT = -4;
+}
+
+message ChildDef {
+  int32 id = 1 [default = 99];
+  float neg_zero = 2 [default = -0.0];
+  ClosedMode cm = 3;
+  string label = 4 [default = "child\n\"ok\"??=", (omnibuf.nano.v1.field).max_size = 32];
+}
+
+message AllDefaults {
+  bool f_bool = 1 [default = true];
+  int32 f_i32 = 2 [default = -42];
+  int32 f_i32_min = 3 [default = -2147483648];
+  int64 f_i64_min = 4 [default = -9223372036854775808];
+  uint32 f_u32 = 5 [default = 4000000000];
+  uint64 f_u64 = 6 [default = 18446744073709551615];
+  sint32 f_s32 = 7 [default = -7];
+  sint64 f_s64 = 8 [default = 1234567890123];
+  fixed32 f_fix32 = 9 [default = 305419896];
+  fixed64 f_fix64 = 10 [default = 1234567890123456789];
+  sfixed32 f_sfix32 = 11 [default = -999];
+  sfixed64 f_sfix64 = 12 [default = -888888888888];
+
+  float f_fl_fin = 13 [default = -12.5];
+  float f_fl_neg0 = 14 [default = -0.0];
+  float f_fl_inf = 15 [default = inf];
+  float f_fl_ninf = 16 [default = -inf];
+  float f_fl_nan = 17 [default = nan];
+
+  double f_db_fin = 18 [default = 3.141592653589793];
+  double f_db_neg0 = 19 [default = -0.0];
+  double f_db_inf = 20 [default = inf];
+  double f_db_ninf = 21 [default = -inf];
+  double f_db_nan = 22 [default = nan];
+
+  OpenMode f_open_enum = 23 [default = OPEN_MODE_FAST];
+  ClosedMode f_closed_enum = 24;
+  ClosedMode f_closed_override = 25 [default = CLOSED_MODE_ALT];
+
+  string f_str = 26 [default = "hello \"world\"\n\t\\ \x017 caf\303\251 \360\237\230\200 ??/", (omnibuf.nano.v1.field).max_size = 64];
+  bytes f_bytes = 27 [default = "\x00\x01\x7f\x80\xff\\\'\"\n", (omnibuf.nano.v1.field).max_size = 16];
+  bytes f_fix_bytes = 28 [default = "\xde\xad\xbe\xef", (omnibuf.nano.v1.field) = {max_size: 4, fixed_length: true}];
+
+  ChildDef lp_child = 29 [features.message_encoding = LENGTH_PREFIXED];
+  ChildDef delim_child = 30 [features.message_encoding = DELIMITED];
+  repeated ChildDef rep_children = 31 [(omnibuf.nano.v1.field).max_count = 3];
+  map<string, ChildDef> map_children = 32 [(omnibuf.nano.v1.field) = {max_count: 3, max_size: 16}];
+
+  oneof pick {
+    int32 o_i32 = 33 [default = 55];
+    float o_neg0 = 34 [default = -0.0];
+    string o_str = 35 [default = "oneof-def", (omnibuf.nano.v1.field).max_size = 24];
+    bytes o_bytes = 36 [default = "\x00\xab\xcd", (omnibuf.nano.v1.field).max_size = 8];
+    ClosedMode o_closed = 37;
+    ChildDef o_child = 38 [features.message_encoding = DELIMITED];
+  }
+}
+`
+		files := map[string]string{"def23.proto": protoSrc}
+		outDir := runProtocPlugin(t, pluginBin, files, "def23.proto")
+
+		driver := `
+#include <assert.h>
+#include <limits.h>
+#include <math.h>
+#include <string.h>
+#include "ob_decode.h"
+#include "ob_encode.h"
+#include "def23.ob.h"
+
+static uint32_t f32_bits(float v) {
+    uint32_t u = 0u;
+    memcpy(&u, &v, sizeof(u));
+    return u;
+}
+
+static uint64_t f64_bits(double v) {
+    uint64_t u = 0u;
+    memcpy(&u, &v, sizeof(u));
+    return u;
+}
+
+static void assert_all_defaults(const def23_AllDefaults *m, bool check_struct_fields) {
+    const char *want_str = "hello \"world\"\n\t\\ \0017 caf\303\251 \360\237\230\200 \?\?/";
+    const uint8_t want_bytes[9] = {0x00u, 0x01u, 0x7Fu, 0x80u, 0xFFu, '\\', '\'', '"', '\n'};
+    const uint8_t want_fix[4] = {0xDEu, 0xADu, 0xBEu, 0xEFu};
+    const uint8_t want_obytes[3] = {0x00u, 0xABu, 0xCDu};
+    uint16_t blen = 0u;
+    const uint8_t *bptr = NULL;
+
+    assert(def23_AllDefaults_get_f_bool(m) == true);
+    assert(def23_AllDefaults_get_f_i32(m) == -42);
+    assert(def23_AllDefaults_get_f_i32_min(m) == INT32_MIN);
+    assert(def23_AllDefaults_get_f_i64_min(m) == INT64_MIN);
+    assert(def23_AllDefaults_get_f_u32(m) == UINT32_C(4000000000));
+    assert(def23_AllDefaults_get_f_u64(m) == UINT64_C(18446744073709551615));
+    assert(def23_AllDefaults_get_f_s32(m) == -7);
+    assert(def23_AllDefaults_get_f_s64(m) == INT64_C(1234567890123));
+    assert(def23_AllDefaults_get_f_fix32(m) == UINT32_C(305419896));
+    assert(def23_AllDefaults_get_f_fix64(m) == UINT64_C(1234567890123456789));
+    assert(def23_AllDefaults_get_f_sfix32(m) == -999);
+    assert(def23_AllDefaults_get_f_sfix64(m) == -INT64_C(888888888888));
+
+    assert(def23_AllDefaults_get_f_fl_fin(m) == -12.5f);
+    assert(f32_bits(def23_AllDefaults_get_f_fl_neg0(m)) == UINT32_C(0x80000000));
+    assert(isinf(def23_AllDefaults_get_f_fl_inf(m)) && def23_AllDefaults_get_f_fl_inf(m) > 0.0f);
+    assert(isinf(def23_AllDefaults_get_f_fl_ninf(m)) && def23_AllDefaults_get_f_fl_ninf(m) < 0.0f);
+    assert(isnan(def23_AllDefaults_get_f_fl_nan(m)));
+
+    assert(def23_AllDefaults_get_f_db_fin(m) == 3.141592653589793);
+    assert(f64_bits(def23_AllDefaults_get_f_db_neg0(m)) == UINT64_C(0x8000000000000000));
+    assert(isinf(def23_AllDefaults_get_f_db_inf(m)) && def23_AllDefaults_get_f_db_inf(m) > 0.0);
+    assert(isinf(def23_AllDefaults_get_f_db_ninf(m)) && def23_AllDefaults_get_f_db_ninf(m) < 0.0);
+    assert(isnan(def23_AllDefaults_get_f_db_nan(m)));
+
+    assert(def23_AllDefaults_get_f_open_enum(m) == def23_OpenMode_OPEN_MODE_FAST);
+    assert(def23_AllDefaults_get_f_closed_enum(m) == def23_ClosedMode_CLOSED_MODE_DEFAULT);
+    assert(def23_AllDefaults_get_f_closed_override(m) == def23_ClosedMode_CLOSED_MODE_ALT);
+
+    assert(strcmp(def23_AllDefaults_get_f_str(m), want_str) == 0);
+    bptr = def23_AllDefaults_get_f_bytes(m, &blen);
+    assert(blen == 9u && memcmp(bptr, want_bytes, 9u) == 0);
+    bptr = def23_AllDefaults_get_f_fix_bytes(m, &blen);
+    assert(blen == 4u && memcmp(bptr, want_fix, 4u) == 0);
+
+    assert(def23_AllDefaults_get_o_i32(m) == 55);
+    assert(f32_bits(def23_AllDefaults_get_o_neg0(m)) == UINT32_C(0x80000000));
+    assert(strcmp(def23_AllDefaults_get_o_str(m), "oneof-def") == 0);
+    bptr = def23_AllDefaults_get_o_bytes(m, &blen);
+    assert(blen == 3u && memcmp(bptr, want_obytes, 3u) == 0);
+    assert(def23_AllDefaults_get_o_closed(m) == def23_ClosedMode_CLOSED_MODE_DEFAULT);
+
+    if (check_struct_fields) {
+        assert(!m->has_f_bool && m->f_bool == true);
+        assert(!m->has_f_i32 && m->f_i32 == -42);
+        assert(!m->has_f_fl_neg0 && f32_bits(m->f_fl_neg0) == UINT32_C(0x80000000));
+        assert(!m->has_f_db_neg0 && f64_bits(m->f_db_neg0) == UINT64_C(0x8000000000000000));
+        assert(!m->has_f_fl_inf && isinf(m->f_fl_inf) && m->f_fl_inf > 0.0f);
+        assert(!m->has_f_db_ninf && isinf(m->f_db_ninf) && m->f_db_ninf < 0.0);
+        assert(!m->has_f_fl_nan && isnan(m->f_fl_nan));
+        assert(!m->has_f_db_nan && isnan(m->f_db_nan));
+        assert(!m->has_f_str && strcmp(m->f_str, want_str) == 0);
+        assert(!m->has_f_bytes && m->f_bytes.size == 9u && memcmp(m->f_bytes.bytes, want_bytes, 9u) == 0);
+        assert(!m->has_f_fix_bytes && memcmp(m->f_fix_bytes, want_fix, 4u) == 0);
+        assert(!m->has_lp_child && m->lp_child.id == 99 && f32_bits(m->lp_child.neg_zero) == UINT32_C(0x80000000));
+        assert(m->lp_child.cm == 7 && strcmp(m->lp_child.label, "child\n\"ok\"\?\?=") == 0);
+        assert(!m->has_delim_child && m->delim_child.id == 99 && m->delim_child.cm == 7);
+    }
+}
+
+int main(void) {
+    /* 1. Getters on init_zero resolve every absent field to declared defaults. */
+    {
+        def23_AllDefaults z = def23_AllDefaults_init_zero;
+        assert_all_defaults(&z, false);
+    }
+
+    /* 2. init_default macro initializes every field and encodes 0 wire bytes. */
+    {
+        def23_AllDefaults d = def23_AllDefaults_init_default;
+        assert_all_defaults(&d, true);
+
+        uint8_t wire[64];
+        ob_ostream_t os = ob_ostream_from_buffer(wire, sizeof(wire));
+        assert(ob_encode(&os, &def23_AllDefaults_msg, &d));
+        assert(os.bytes_written == 0u);
+    }
+
+    /* 3. _init() on poisoned memory sets all defaults cleanly. */
+    {
+        def23_AllDefaults m;
+        memset(&m, 0xAA, sizeof(m));
+        def23_AllDefaults_init(&m);
+        assert_all_defaults(&m, true);
+    }
+
+    /* 4. Present fields equal to default MUST emit on wire and round-trip with has_* == true. */
+    {
+        def23_AllDefaults src = def23_AllDefaults_init_default;
+        src.has_f_bool = true;
+        src.has_f_i32 = true;
+        src.has_f_fl_neg0 = true;
+        src.has_f_fl_inf = true;
+        src.has_f_fl_ninf = true;
+        src.has_f_fl_nan = true;
+        src.has_f_db_neg0 = true;
+        src.has_f_db_inf = true;
+        src.has_f_db_ninf = true;
+        src.has_f_db_nan = true;
+        src.has_f_open_enum = true;
+        src.has_f_closed_enum = true;
+        src.has_f_str = true;
+        src.has_f_bytes = true;
+        src.has_f_fix_bytes = true;
+
+        uint8_t wire[1024];
+        ob_ostream_t os = ob_ostream_from_buffer(wire, sizeof(wire));
+        assert(ob_encode(&os, &def23_AllDefaults_msg, &src));
+        assert(os.bytes_written > 0u);
+
+        def23_AllDefaults dec;
+        memset(&dec, 0x55, sizeof(dec));
+        ob_istream_t is = ob_istream_from_buffer(wire, os.bytes_written);
+        assert(ob_decode(&is, &def23_AllDefaults_msg, &dec));
+        assert(is.bytes_left == 0u);
+
+        assert(dec.has_f_bool && dec.f_bool == true);
+        assert(dec.has_f_i32 && dec.f_i32 == -42);
+        assert(dec.has_f_fl_neg0 && f32_bits(dec.f_fl_neg0) == UINT32_C(0x80000000));
+        assert(dec.has_f_fl_inf && isinf(dec.f_fl_inf) && dec.f_fl_inf > 0.0f);
+        assert(dec.has_f_fl_ninf && isinf(dec.f_fl_ninf) && dec.f_fl_ninf < 0.0f);
+        assert(dec.has_f_fl_nan && isnan(dec.f_fl_nan));
+        assert(dec.has_f_db_neg0 && f64_bits(dec.f_db_neg0) == UINT64_C(0x8000000000000000));
+        assert(dec.has_f_db_inf && isinf(dec.f_db_inf) && dec.f_db_inf > 0.0);
+        assert(dec.has_f_db_ninf && isinf(dec.f_db_ninf) && dec.f_db_ninf < 0.0);
+        assert(dec.has_f_db_nan && isnan(dec.f_db_nan));
+        assert(dec.has_f_open_enum && dec.f_open_enum == 3);
+        assert(dec.has_f_closed_enum && dec.f_closed_enum == 7);
+        assert(dec.has_f_str && dec.has_f_bytes && dec.has_f_fix_bytes);
+    }
+
+    /* 5. Present explicit 0 / +0.0 / false / empty string / empty bytes override non-zero defaults. */
+    {
+        def23_AllDefaults src = def23_AllDefaults_init_zero;
+        src.has_f_bool = true;
+        src.f_bool = false;
+        src.has_f_i32 = true;
+        src.f_i32 = 0;
+        src.has_f_fl_neg0 = true;
+        src.f_fl_neg0 = 0.0f; /* +0.0 */
+        src.has_f_db_neg0 = true;
+        src.f_db_neg0 = 0.0;  /* +0.0 */
+        src.has_f_closed_enum = true;
+        src.f_closed_enum = 0;
+        src.has_f_str = true;
+        src.f_str[0] = '\0';
+        src.has_f_bytes = true;
+        src.f_bytes.size = 0u;
+        src.has_f_fix_bytes = true; /* all zeros */
+        src.has_lp_child = true;    /* empty child -> nested absent fields must decode to defaults */
+        src.has_delim_child = true; /* empty delimited child */
+        src.rep_children_count = 1u;
+        src.map_children_count = 1u;
+        strcpy(src.map_children[0].key, "empty");
+        src.which_pick = def23_AllDefaults_o_child_tag;
+
+        uint8_t wire[1024];
+        ob_ostream_t os = ob_ostream_from_buffer(wire, sizeof(wire));
+        assert(ob_encode(&os, &def23_AllDefaults_msg, &src));
+        assert(os.bytes_written > 0u);
+
+        def23_AllDefaults dec;
+        memset(&dec, 0xAA, sizeof(dec));
+        ob_istream_t is = ob_istream_from_buffer(wire, os.bytes_written);
+        assert(ob_decode(&is, &def23_AllDefaults_msg, &dec));
+        assert(is.bytes_left == 0u);
+
+        assert(dec.has_f_bool && def23_AllDefaults_get_f_bool(&dec) == false);
+        assert(dec.has_f_i32 && def23_AllDefaults_get_f_i32(&dec) == 0);
+        assert(dec.has_f_fl_neg0 && f32_bits(def23_AllDefaults_get_f_fl_neg0(&dec)) == 0u);
+        assert(dec.has_f_db_neg0 && f64_bits(def23_AllDefaults_get_f_db_neg0(&dec)) == 0u);
+        assert(dec.has_f_closed_enum && def23_AllDefaults_get_f_closed_enum(&dec) == 0);
+        assert(dec.has_f_str && strcmp(def23_AllDefaults_get_f_str(&dec), "") == 0);
+        uint16_t blen = 99u;
+        const uint8_t *bptr = def23_AllDefaults_get_f_bytes(&dec, &blen);
+        assert(dec.has_f_bytes && bptr != NULL && blen == 0u);
+        bptr = def23_AllDefaults_get_f_fix_bytes(&dec, &blen);
+        assert(dec.has_f_fix_bytes && blen == 4u && bptr[0] == 0u && bptr[3] == 0u);
+
+        /* Nested empty children decoded defaults! */
+        assert(dec.has_lp_child && !dec.lp_child.has_id && dec.lp_child.id == 99);
+        assert(f32_bits(dec.lp_child.neg_zero) == UINT32_C(0x80000000));
+        assert(dec.lp_child.cm == 7 && strcmp(dec.lp_child.label, "child\n\"ok\"\?\?=") == 0);
+        assert(dec.has_delim_child && !dec.delim_child.has_id && dec.delim_child.id == 99);
+        assert(dec.rep_children_count == 1u && dec.rep_children[0].id == 99 && dec.rep_children[0].cm == 7);
+        assert(dec.map_children_count == 1u && dec.map_children[0].value.id == 99 && dec.map_children[0].value.cm == 7);
+        assert(dec.which_pick == def23_AllDefaults_o_child_tag && dec.pick.o_child.id == 99 && dec.pick.o_child.cm == 7);
+
+        /* 6. Replace mode decode with a partial message clears all absent fields back to defaults. */
+        def23_AllDefaults partial = def23_AllDefaults_init_zero;
+        partial.has_f_i32 = true;
+        partial.f_i32 = 123;
+        os = ob_ostream_from_buffer(wire, sizeof(wire));
+        assert(ob_encode(&os, &def23_AllDefaults_msg, &partial));
+
+        is = ob_istream_from_buffer(wire, os.bytes_written);
+        assert(ob_decode(&is, &def23_AllDefaults_msg, &dec));
+        assert(dec.has_f_i32 && dec.f_i32 == 123);
+        assert(!dec.has_f_bool && dec.f_bool == true);
+        assert(!dec.has_f_fl_neg0 && f32_bits(dec.f_fl_neg0) == UINT32_C(0x80000000));
+        assert(!dec.has_f_db_neg0 && f64_bits(dec.f_db_neg0) == UINT64_C(0x8000000000000000));
+        assert(!dec.has_f_closed_enum && dec.f_closed_enum == 7);
+        assert(!dec.has_f_str && !dec.has_f_bytes && !dec.has_f_fix_bytes);
+        assert(!dec.has_lp_child && !dec.has_delim_child && dec.rep_children_count == 0u && dec.map_children_count == 0u && dec.which_pick == 0u);
+
+        /* 7. _reset() clears remaining set field back to defaults. */
+        def23_AllDefaults_reset(&dec);
+        assert_all_defaults(&dec, true);
+    }
+
+    return 0;
+}
+`
+		compileAndRunC99(t, outDir, "def23.ob.c", "test_def23.c", driver)
+	})
 }

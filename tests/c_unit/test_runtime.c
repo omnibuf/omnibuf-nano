@@ -131,7 +131,7 @@ static const ob_field_t SubMsg_fields[] = {
     {1u, OB_WIRE_SINT,   OB_FLAG_SINGULAR, offsetof(SubMsg, id),    0u, sizeof(int32_t), 1u, NULL},
     {2u, OB_WIRE_STRING, OB_FLAG_SINGULAR, offsetof(SubMsg, label), 0u, 32u,             1u, NULL}
 };
-static const ob_msgdesc_t SubMsg_msg = {SubMsg_fields, 2u, sizeof(SubMsg)};
+static const ob_msgdesc_t SubMsg_msg = {SubMsg_fields, 2u, sizeof(SubMsg), NULL};
 
 typedef struct {
     char key[16];
@@ -142,7 +142,7 @@ static const ob_field_t MapEntry_fields[] = {
     {1u, OB_WIRE_STRING, OB_FLAG_SINGULAR, offsetof(MapEntry, key),   0u, 16u,              1u, NULL},
     {2u, OB_WIRE_UINT,   OB_FLAG_SINGULAR, offsetof(MapEntry, value), 0u, sizeof(uint64_t), 1u, NULL}
 };
-static const ob_msgdesc_t MapEntry_msg = {MapEntry_fields, 2u, sizeof(MapEntry)};
+static const ob_msgdesc_t MapEntry_msg = {MapEntry_fields, 2u, sizeof(MapEntry), NULL};
 
 typedef struct {
     uint32_t u32;
@@ -193,7 +193,7 @@ static const ob_field_t AllMsg_fields[] = {
     {17u, OB_WIRE_BOOL_FALSE, OB_FLAG_OPTIONAL, offsetof(AllMsg, opt_bool), offsetof(AllMsg, has_opt_bool), sizeof(bool), 1u, NULL},
     {18u, OB_WIRE_UINT,       OB_FLAG_REPEATED | OB_FLAG_FIXED_LEN, offsetof(AllMsg, fixed_arr), 0u, sizeof(uint32_t), 3u, NULL}
 };
-static const ob_msgdesc_t AllMsg_msg = {AllMsg_fields, 18u, sizeof(AllMsg)};
+static const ob_msgdesc_t AllMsg_msg = {AllMsg_fields, 18u, sizeof(AllMsg), NULL};
 
 /* Byte-by-byte streaming callback to verify true streaming I/O. */
 typedef struct {
@@ -531,7 +531,7 @@ static void test_error_cases(void) {
         static const ob_field_t req_fields[] = {
             {1u, OB_WIRE_SINT, OB_FLAG_REQUIRED, offsetof(ReqMsg, req_id), 0u, sizeof(int32_t), 1u, NULL}
         };
-        static const ob_msgdesc_t req_desc = {req_fields, 1u, sizeof(ReqMsg)};
+        static const ob_msgdesc_t req_desc = {req_fields, 1u, sizeof(ReqMsg), NULL};
 
         uint8_t buf[8];
         ob_ostream_t os = ob_ostream_from_buffer(buf, sizeof(buf));
@@ -556,7 +556,7 @@ static void test_error_cases(void) {
             fields[i].array_size = 1u;
             fields[i].submsg = NULL;
         }
-        ob_msgdesc_t big_desc = {fields, 257u, sizeof(BigMsg)};
+        ob_msgdesc_t big_desc = {fields, 257u, sizeof(BigMsg), NULL};
         BigMsg dst;
         ob_istream_t is = ob_istream_from_buffer(NULL, 0u);
         assert(!ob_decode(&is, &big_desc, &dst));
@@ -670,7 +670,7 @@ static void test_map_duplicate_keys(void) {
             {1u, OB_WIRE_SINT, OB_FLAG_SINGULAR, offsetof(IntMapEntry, key),   0u, sizeof(int32_t),  1u, NULL},
             {2u, OB_WIRE_UINT, OB_FLAG_SINGULAR, offsetof(IntMapEntry, value), 0u, sizeof(uint32_t), 1u, NULL}
         };
-        static const ob_msgdesc_t ime_desc = {ime_fields, 2u, sizeof(IntMapEntry)};
+        static const ob_msgdesc_t ime_desc = {ime_fields, 2u, sizeof(IntMapEntry), NULL};
 
         typedef struct {
             uint16_t m_count;
@@ -679,7 +679,7 @@ static void test_map_duplicate_keys(void) {
         static const ob_field_t imm_fields[] = {
             {1u, OB_WIRE_MAP, OB_FLAG_MAP, offsetof(IntMapMsg, m), offsetof(IntMapMsg, m_count), sizeof(IntMapEntry), 2u, &ime_desc}
         };
-        static const ob_msgdesc_t imm_desc = {imm_fields, 1u, sizeof(IntMapMsg)};
+        static const ob_msgdesc_t imm_desc = {imm_fields, 1u, sizeof(IntMapMsg), NULL};
 
         uint8_t body[64];
         ob_ostream_t bs = ob_ostream_from_buffer(body, sizeof(body));
@@ -719,7 +719,7 @@ static void test_map_duplicate_keys(void) {
             {1u, OB_WIRE_STRING, OB_FLAG_SINGULAR, offsetof(BigKeyEntry, key),   0u, 300u,             1u, NULL},
             {2u, OB_WIRE_UINT,   OB_FLAG_SINGULAR, offsetof(BigKeyEntry, value), 0u, sizeof(uint32_t), 1u, NULL}
         };
-        static const ob_msgdesc_t bke_desc = {bke_fields, 2u, sizeof(BigKeyEntry)};
+        static const ob_msgdesc_t bke_desc = {bke_fields, 2u, sizeof(BigKeyEntry), NULL};
 
         typedef struct {
             uint16_t m_count;
@@ -728,7 +728,7 @@ static void test_map_duplicate_keys(void) {
         static const ob_field_t bkm_fields[] = {
             {1u, OB_WIRE_MAP, OB_FLAG_MAP, offsetof(BigKeyMsg, m), offsetof(BigKeyMsg, m_count), sizeof(BigKeyEntry), 1u, &bke_desc}
         };
-        static const ob_msgdesc_t bkm_desc = {bkm_fields, 1u, sizeof(BigKeyMsg)};
+        static const ob_msgdesc_t bkm_desc = {bkm_fields, 1u, sizeof(BigKeyMsg), NULL};
 
         /* 260-byte valid UTF-8 key with a 3-byte UTF-8 sequence straddling offset 64 (bytes 63..65). */
         uint8_t valid_key[260];
@@ -880,7 +880,7 @@ static void test_optional_explicit_presence_all_types(void) {
         {22u, OB_WIRE_BYTES,      OB_FLAG_ONEOF,    offsetof(OptAllMsg, o.o_raw),  offsetof(OptAllMsg, which_o),  8u,                   1u, NULL},
         {23u, OB_WIRE_SUBMSG,     OB_FLAG_ONEOF,    offsetof(OptAllMsg, o.o_sub),  offsetof(OptAllMsg, which_o),  sizeof(SubMsg),       1u, &SubMsg_msg}
     };
-    static const ob_msgdesc_t opt_desc = {opt_fields, 23u, sizeof(OptAllMsg)};
+    static const ob_msgdesc_t opt_desc = {opt_fields, 23u, sizeof(OptAllMsg), NULL};
 
     /* 1. All absent -> 0 wire bytes */
     {
@@ -1054,6 +1054,136 @@ static void test_optional_explicit_presence_all_types(void) {
     }
 }
 
+typedef struct {
+    bool has_num;
+    int32_t num;
+    bool has_neg0;
+    float neg0;
+    bool has_tag;
+    char tag[16];
+} DefChild;
+
+static void DefChild_init_defaults(void *dst) {
+    DefChild *m = (DefChild *)dst;
+    m->num = 77;
+    m->neg0 = -0.0f;
+    memcpy(m->tag, "def", 4u);
+}
+
+static const ob_field_t DefChild_fields[] = {
+    {1u, OB_WIRE_SINT,    OB_FLAG_OPTIONAL, offsetof(DefChild, num),  offsetof(DefChild, has_num),  sizeof(int32_t), 1u, NULL},
+    {2u, OB_WIRE_FLOAT32, OB_FLAG_OPTIONAL, offsetof(DefChild, neg0), offsetof(DefChild, has_neg0), sizeof(float),   1u, NULL},
+    {3u, OB_WIRE_STRING,  OB_FLAG_OPTIONAL, offsetof(DefChild, tag),  offsetof(DefChild, has_tag),  16u,             1u, NULL}
+};
+static const ob_msgdesc_t DefChild_msg = {DefChild_fields, 3u, sizeof(DefChild), DefChild_init_defaults};
+
+typedef struct {
+    char key[16];
+    DefChild value;
+} DefMapEntry;
+
+static const ob_field_t DefMapEntry_fields[] = {
+    {1u, OB_WIRE_STRING, OB_FLAG_SINGULAR, offsetof(DefMapEntry, key),   0u, 16u,              1u, NULL},
+    {2u, OB_WIRE_SUBMSG, OB_FLAG_SINGULAR, offsetof(DefMapEntry, value), 0u, sizeof(DefChild), 1u, &DefChild_msg}
+};
+static const ob_msgdesc_t DefMapEntry_msg = {DefMapEntry_fields, 2u, sizeof(DefMapEntry), NULL};
+
+typedef struct {
+    bool has_child;
+    DefChild child;
+    uint16_t list_count;
+    DefChild list[2];
+    uint16_t kv_count;
+    DefMapEntry kv[2];
+    uint16_t which_pick;
+    union {
+        int32_t pick_i32;
+        DefChild pick_child;
+    } pick;
+} DefParent;
+
+static void DefParent_init_defaults(void *dst) {
+    DefParent *m = (DefParent *)dst;
+    DefChild_init_defaults(&m->child);
+}
+
+static const ob_field_t DefParent_fields[] = {
+    {1u, OB_WIRE_SUBMSG, OB_FLAG_OPTIONAL, offsetof(DefParent, child),           offsetof(DefParent, has_child),  sizeof(DefChild),    1u, &DefChild_msg},
+    {2u, OB_WIRE_SUBMSG, OB_FLAG_REPEATED, offsetof(DefParent, list),            offsetof(DefParent, list_count), sizeof(DefChild),    2u, &DefChild_msg},
+    {3u, OB_WIRE_MAP,    OB_FLAG_MAP,      offsetof(DefParent, kv),              offsetof(DefParent, kv_count),   sizeof(DefMapEntry), 2u, &DefMapEntry_msg},
+    {4u, OB_WIRE_SINT,   OB_FLAG_ONEOF,    offsetof(DefParent, pick.pick_i32),   offsetof(DefParent, which_pick), sizeof(int32_t),     1u, NULL},
+    {5u, OB_WIRE_SUBMSG, OB_FLAG_ONEOF,    offsetof(DefParent, pick.pick_child), offsetof(DefParent, which_pick), sizeof(DefChild),    1u, &DefChild_msg}
+};
+static const ob_msgdesc_t DefParent_msg = {DefParent_fields, 5u, sizeof(DefParent), DefParent_init_defaults};
+
+static void test_init_defaults_and_replace_mode(void) {
+    /* 1. ob_msg_init sets nested defaults, encodes to 0 bytes when all absent. */
+    DefParent p;
+    memset(&p, 0xAA, sizeof(p));
+    ob_msg_init(&DefParent_msg, &p);
+    assert(!p.has_child && !p.child.has_num && p.child.num == 77);
+    uint32_t bits = 0u;
+    memcpy(&bits, &p.child.neg0, sizeof(bits));
+    assert(bits == 0x80000000u);
+    assert(strcmp(p.child.tag, "def") == 0);
+
+    uint8_t wire[256];
+    ob_ostream_t os = ob_ostream_from_buffer(wire, sizeof(wire));
+    assert(ob_encode(&os, &DefParent_msg, &p));
+    assert(os.bytes_written == 0u);
+
+    /* 2. Encode present empty submessages inside singular, repeated, map, oneof ->
+     *    ob_decode populates defaults on every absent submessage field. */
+    p.has_child = true;
+    p.child.has_num = true;
+    p.child.num = 0;
+    p.child.has_neg0 = true;
+    p.child.neg0 = 0.0f; /* +0.0 */
+    p.list_count = 1u;
+    ob_msg_init(&DefChild_msg, &p.list[0]);
+    p.kv_count = 1u;
+    strcpy(p.kv[0].key, "k");
+    ob_msg_init(&DefChild_msg, &p.kv[0].value);
+    p.which_pick = 5u;
+    ob_msg_init(&DefChild_msg, &p.pick.pick_child);
+
+    os = ob_ostream_from_buffer(wire, sizeof(wire));
+    assert(ob_encode(&os, &DefParent_msg, &p));
+    assert(os.bytes_written > 0u);
+
+    DefParent dec;
+    memset(&dec, 0x55, sizeof(dec));
+    ob_istream_t is = ob_istream_from_buffer(wire, os.bytes_written);
+    assert(ob_decode(&is, &DefParent_msg, &dec));
+    assert(dec.has_child && dec.child.has_num && dec.child.num == 0);
+    memcpy(&bits, &dec.child.neg0, sizeof(bits));
+    assert(dec.child.has_neg0 && bits == 0u);
+    assert(!dec.child.has_tag && strcmp(dec.child.tag, "def") == 0);
+    assert(dec.list_count == 1u && !dec.list[0].has_num && dec.list[0].num == 77);
+    assert(strcmp(dec.list[0].tag, "def") == 0);
+    assert(dec.kv_count == 1u && strcmp(dec.kv[0].key, "k") == 0 && dec.kv[0].value.num == 77);
+    assert(dec.which_pick == 5u && dec.pick.pick_child.num == 77 && strcmp(dec.pick.pick_child.tag, "def") == 0);
+
+    /* 3. Replace mode (ob_decode) with empty input clears previously set fields back to defaults. */
+    is = ob_istream_from_buffer(wire, 0u);
+    assert(ob_decode(&is, &DefParent_msg, &dec));
+    assert(!dec.has_child && !dec.child.has_num && dec.child.num == 77);
+    memcpy(&bits, &dec.child.neg0, sizeof(bits));
+    assert(!dec.child.has_neg0 && bits == 0x80000000u);
+    assert(dec.list_count == 0u && dec.kv_count == 0u && dec.which_pick == 0u);
+
+    /* 4. Merge mode (ob_decode_noinit) on zeroed struct initializes newly-present submessage defaults. */
+    memset(&dec, 0, sizeof(dec));
+    uint8_t child_only[16];
+    os = ob_ostream_from_buffer(child_only, sizeof(child_only));
+    assert(ob_write_tag(&os, 1u, OB_WIRE_SUBMSG));
+    assert(ob_varint_encode(&os, 0u));
+    is = ob_istream_from_buffer(child_only, os.bytes_written);
+    assert(ob_decode_noinit(&is, &DefParent_msg, &dec));
+    assert(dec.has_child && !dec.child.has_num && dec.child.num == 77);
+    assert(strcmp(dec.child.tag, "def") == 0);
+}
+
 int main(void) {
     test_varint_boundaries();
     test_zigzag();
@@ -1063,6 +1193,7 @@ int main(void) {
     test_error_cases();
     test_map_duplicate_keys();
     test_optional_explicit_presence_all_types();
+    test_init_defaults_and_replace_mode();
     printf("All C99 runtime unit tests passed!\n");
     return 0;
 }

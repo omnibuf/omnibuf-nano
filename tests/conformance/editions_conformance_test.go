@@ -2,13 +2,16 @@ package conformance_test
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"testing"
 
 	"github.com/omnibuf/omnibuf-go/omnibufproto"
+	"github.com/omnibuf/omnibuf-go/wire"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protodesc"
 	"google.golang.org/protobuf/reflect/protoreflect"
@@ -500,6 +503,210 @@ int main(void) {
 		}
 		if !proto.Equal(orig, decoded) {
 			t.Fatalf("DELIMITED roundtrip mismatch:\norig:    %v\ndecoded: %v", orig, decoded)
+		}
+	})
+
+	// Verify Editions CLOSED enums (including non-zero first enumerator and unknown negative values)
+	// and non-zero [default = ...] values round-trip byte-for-byte on the OmniBuf wire format.
+	t.Run("Editions_ClosedEnumsAndNonZeroDefaults_WireRoundtrip", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		schemaSrc := `edition = "2024";
+package omnibuf.eddef;
+import option "omnibuf/nano/v1/options.proto";
+
+export enum ClosedStatus {
+  option features.enum_type = CLOSED;
+  CLOSED_STATUS_START = 5;
+  CLOSED_STATUS_ALT = 9;
+  CLOSED_STATUS_ZERO = 0;
+}
+
+export enum ClosedMapVal {
+  option features.enum_type = CLOSED;
+  CLOSED_MAP_ZERO = 0;
+  CLOSED_MAP_ONE = 1;
+}
+
+export message DefaultsMsg {
+  int32 def_i32 = 1 [default = -42];
+  bool def_bool = 2 [default = true];
+  float def_neg0 = 3 [default = -0.0];
+  double def_inf = 4 [default = inf];
+  string def_str = 5 [default = "hello\n\"world\"", (omnibuf.nano.v1.field).max_size = 32];
+  bytes def_bytes = 6 [default = "\x00\x01\xff", (omnibuf.nano.v1.field).max_size = 16];
+  ClosedStatus def_closed = 7;
+  repeated ClosedStatus rep_closed = 8 [(omnibuf.nano.v1.field).max_count = 4];
+  map<string, ClosedMapVal> map_closed = 9 [(omnibuf.nano.v1.field) = {max_count: 4, max_size: 16}];
+}
+`
+		protoPath := filepath.Join(tmpDir, "ed_def.proto")
+		if err := os.WriteFile(protoPath, []byte(schemaSrc), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		protoc := exec.Command("protoc",
+			"-I", tmpDir,
+			"-I", protoDir,
+			"--plugin=protoc-gen-omnibuf-nano="+pluginBin,
+			"--omnibuf-nano_out="+tmpDir,
+			protoPath,
+		)
+		if out, err := protoc.CombinedOutput(); err != nil {
+			t.Fatalf("protoc ed_def failed: %v\n%s", err, string(out))
+		}
+
+		cSrc := `
+#include <stdio.h>
+#include <stdint.h>
+#include <string.h>
+#include "ob_common.h"
+#include "ob_decode.h"
+#include "ob_encode.h"
+#include "ed_def.ob.h"
+
+typedef struct {
+    uint8_t *buf;
+    size_t pos;
+    size_t cap;
+} out_state_t;
+
+static bool write_cb(ob_ostream_t *stream, const uint8_t *buf, size_t count) {
+    out_state_t *st = (out_state_t *)stream->state;
+    if (count > st->cap - st->pos) {
+        return false;
+    }
+    memcpy(st->buf + st->pos, buf, count);
+    st->pos += count;
+    return true;
+}
+
+int main(void) {
+    static uint8_t in_buf[8192];
+    static uint8_t out_buf[8192];
+    size_t in_len = 0u;
+    for (;;) {
+        size_t n = fread(in_buf + in_len, 1u, sizeof(in_buf) - in_len, stdin);
+        in_len += n;
+        if (n == 0u) {
+            break;
+        }
+    }
+    omnibuf_eddef_DefaultsMsg msg = omnibuf_eddef_DefaultsMsg_init_default;
+    ob_istream_t is = ob_istream_from_buffer(in_buf, in_len);
+    if (!ob_decode(&is, &omnibuf_eddef_DefaultsMsg_msg, &msg)) {
+        fprintf(stderr, "ob_decode failed: %s\n", is.errmsg ? is.errmsg : "unknown");
+        return 1;
+    }
+    out_state_t st = {out_buf, 0u, sizeof(out_buf)};
+    ob_ostream_t os = {write_cb, &st, sizeof(out_buf), 0u, NULL};
+    if (!ob_encode(&os, &omnibuf_eddef_DefaultsMsg_msg, &msg)) {
+        fprintf(stderr, "ob_encode failed: %s\n", os.errmsg ? os.errmsg : "unknown");
+        return 1;
+    }
+    if (os.bytes_written > 0u) {
+        if (fwrite(out_buf, 1u, os.bytes_written, stdout) != os.bytes_written) {
+            return 2;
+        }
+    }
+    return 0;
+}
+`
+		cSrcPath := filepath.Join(tmpDir, "ed_def_rt.c")
+		if err := os.WriteFile(cSrcPath, []byte(cSrc), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cBin := filepath.Join(tmpDir, "ed_def_rt")
+		cc := exec.Command("cc",
+			"-Wall", "-Wextra", "-Werror", "-std=c99", "-pedantic",
+			"-Wshadow", "-Wundef", "-Wcast-align", "-Wstrict-aliasing=2", "-Wdouble-promotion",
+			"-fsanitize=address,undefined",
+			"-I", runtimeDir,
+			"-I", tmpDir,
+			filepath.Join(runtimeDir, "ob_varint.c"),
+			filepath.Join(runtimeDir, "ob_encode.c"),
+			filepath.Join(runtimeDir, "ob_decode.c"),
+			filepath.Join(tmpDir, "ed_def.ob.c"),
+			cSrcPath,
+			"-o", cBin,
+		)
+		if out, err := cc.CombinedOutput(); err != nil {
+			t.Fatalf("cc ed_def failed: %v\n%s", err, string(out))
+		}
+
+		h := &harness{binPath: cBin}
+		tag := func(b []byte, fnum uint32, wt uint8) []byte {
+			return wire.AppendVarint(b, (uint64(fnum)<<4)|uint64(wt))
+		}
+
+		// 1. Empty message -> 0 bytes (absent non-zero defaults and closed enum first value are not emitted).
+		if cEmpty := h.runCRoundtrip(t, nil); len(cEmpty) != 0 {
+			t.Fatalf("expected 0 wire bytes for absent defaults, got %d (%x)", len(cEmpty), cEmpty)
+		}
+
+		// 2. Explicit zero / +0.0 / false / "" / empty bytes / closed enum 0 round-trip byte-for-byte.
+		var zeroWire []byte
+		zeroWire = tag(zeroWire, 1, wire.WireSint)
+		zeroWire = wire.AppendVarint(zeroWire, wire.EncodeZigZag(0))
+		zeroWire = tag(zeroWire, 2, wire.WireBoolFalse)
+		zeroWire = tag(zeroWire, 3, wire.WireFloat32)
+		zeroWire = binary.LittleEndian.AppendUint32(zeroWire, 0) // +0.0f
+		zeroWire = tag(zeroWire, 4, wire.WireFloat64)
+		zeroWire = binary.LittleEndian.AppendUint64(zeroWire, 0) // +0.0
+		zeroWire = tag(zeroWire, 5, wire.WireString)
+		zeroWire = wire.AppendVarint(zeroWire, 0)
+		zeroWire = tag(zeroWire, 6, wire.WireBytes)
+		zeroWire = wire.AppendVarint(zeroWire, 0)
+		zeroWire = tag(zeroWire, 7, wire.WireSint)
+		zeroWire = wire.AppendVarint(zeroWire, wire.EncodeZigZag(0))
+
+		cZero := h.runCRoundtrip(t, zeroWire)
+		if !bytes.Equal(zeroWire, cZero) {
+			t.Fatalf("explicit zero wire mismatch:\nwant: %x\ngot:  %x", zeroWire, cZero)
+		}
+
+		// 3. Present fields equal to defaults + -0.0 + inf + unknown negative closed enum values
+		// in singular, repeated, and map value round-trip byte-for-byte.
+		var eqWire []byte
+		eqWire = tag(eqWire, 1, wire.WireSint)
+		eqWire = wire.AppendVarint(eqWire, wire.EncodeZigZag(-42))
+		eqWire = tag(eqWire, 2, wire.WireBoolTrue)
+		eqWire = tag(eqWire, 3, wire.WireFloat32)
+		eqWire = binary.LittleEndian.AppendUint32(eqWire, math.Float32bits(float32(math.Copysign(0, -1))))
+		eqWire = tag(eqWire, 4, wire.WireFloat64)
+		eqWire = binary.LittleEndian.AppendUint64(eqWire, math.Float64bits(math.Inf(1)))
+		strVal := "hello\n\"world\""
+		eqWire = tag(eqWire, 5, wire.WireString)
+		eqWire = wire.AppendVarint(eqWire, uint64(len(strVal)))
+		eqWire = append(eqWire, strVal...)
+		rawVal := []byte{0x00, 0x01, 0xFF}
+		eqWire = tag(eqWire, 6, wire.WireBytes)
+		eqWire = wire.AppendVarint(eqWire, uint64(len(rawVal)))
+		eqWire = append(eqWire, rawVal...)
+		eqWire = tag(eqWire, 7, wire.WireSint)
+		eqWire = wire.AppendVarint(eqWire, wire.EncodeZigZag(-77)) // unknown negative closed enum
+		// Repeated closed enum WireArray (WireSint) with known + unknown negative values.
+		var arrBody []byte
+		arrBody = append(arrBody, wire.WireSint)
+		arrBody = wire.AppendVarint(arrBody, 2)
+		arrBody = wire.AppendVarint(arrBody, wire.EncodeZigZag(5))
+		arrBody = wire.AppendVarint(arrBody, wire.EncodeZigZag(-999))
+		eqWire = tag(eqWire, 8, wire.WireArray)
+		eqWire = wire.AppendVarint(eqWire, uint64(len(arrBody)))
+		eqWire = append(eqWire, arrBody...)
+		// Map<string, ClosedMapVal> WireMap (WireString -> WireSint) with unknown negative enum value.
+		var mapBody []byte
+		mapBody = append(mapBody, wire.WireString, wire.WireSint)
+		mapBody = wire.AppendVarint(mapBody, 1)
+		mapBody = wire.AppendVarint(mapBody, 1)
+		mapBody = append(mapBody, 'k')
+		mapBody = wire.AppendVarint(mapBody, wire.EncodeZigZag(-123))
+		eqWire = tag(eqWire, 9, wire.WireMap)
+		eqWire = wire.AppendVarint(eqWire, uint64(len(mapBody)))
+		eqWire = append(eqWire, mapBody...)
+
+		cEq := h.runCRoundtrip(t, eqWire)
+		if !bytes.Equal(eqWire, cEq) {
+			t.Fatalf("equal-to-default & unknown closed enum wire mismatch:\nwant: %x\ngot:  %x", eqWire, cEq)
 		}
 	})
 }

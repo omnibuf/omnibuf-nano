@@ -92,7 +92,97 @@ static bool read_le64(ob_istream_t *stream, uint64_t *out) {
     return true;
 }
 
-static bool ob_skip_value(ob_istream_t *stream, uint8_t wt) {
+typedef struct {
+    uint8_t rem;
+    uint8_t min_cont;
+    uint8_t max_cont;
+} ob_utf8_stream_t;
+
+static bool ob_utf8_stream_feed(ob_utf8_stream_t *st, const uint8_t *buf, size_t len);
+
+static bool ob_is_valid_map_key_wt(uint8_t wt) {
+    switch (wt) {
+    case OB_WIRE_UINT:
+    case OB_WIRE_SINT:
+    case OB_WIRE_BOOL_FALSE:
+    case OB_WIRE_FIXED32:
+    case OB_WIRE_FIXED64:
+    case OB_WIRE_SFIXED32:
+    case OB_WIRE_SFIXED64:
+    case OB_WIRE_STRING:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool ob_skip_value_depth(ob_istream_t *stream, uint8_t wt, bool in_collection,
+                                unsigned int depth);
+
+static bool ob_skip_submsg_stream(ob_istream_t *stream, size_t blen, bool is_schema_meta,
+                                  unsigned int depth) {
+    if (depth > OB_MAX_DEPTH) {
+        OB_RETURN_ERROR(stream, "nesting depth exceeded");
+    }
+    ob_istream_t sub;
+    sub.callback = stream->callback;
+    sub.state = stream->state;
+    sub.bytes_left = blen;
+    sub.errmsg = NULL;
+    size_t parent_rem = stream->bytes_left - blen;
+
+    while (sub.bytes_left > 0u) {
+        uint64_t raw_tag = 0;
+        if (!ob_varint_decode(&sub, &raw_tag)) {
+            stream->errmsg = sub.errmsg;
+            return false;
+        }
+        uint64_t fnum = raw_tag >> 4;
+        uint8_t fwt = (uint8_t)(raw_tag & 0x0Fu);
+        if (fnum > OB_MAX_FIELD_NUM) {
+            OB_RETURN_ERROR(stream, "invalid field number");
+        }
+        if (fnum == 0u) {
+            if (is_schema_meta) {
+                OB_RETURN_ERROR(stream, "nested Field #0 inside SchemaMeta");
+            }
+            if (fwt != OB_WIRE_SUBMSG) {
+                OB_RETURN_ERROR(stream, "invalid Field #0 wire type");
+            }
+            uint64_t f0_len = 0;
+            if (!ob_varint_decode(&sub, &f0_len) || f0_len > (uint64_t)sub.bytes_left) {
+                stream->errmsg = sub.errmsg != NULL ? sub.errmsg : "Field #0 length exceeds stream";
+                return false;
+            }
+            if (!ob_skip_submsg_stream(&sub, (size_t)f0_len, true, depth + 1u)) {
+                stream->errmsg = sub.errmsg;
+                return false;
+            }
+            continue;
+        }
+        if (is_schema_meta) {
+            if (fnum == 1u && fwt != OB_WIRE_STRING) {
+                OB_RETURN_ERROR(stream, "SchemaMeta type_name must be WireString");
+            }
+            if ((fnum == 2u || fnum == 3u) && fwt != OB_WIRE_MAP) {
+                OB_RETURN_ERROR(stream, "SchemaMeta map field must be WireMap");
+            }
+        }
+        if (!ob_skip_value_depth(&sub, fwt, false, depth)) {
+            stream->errmsg = sub.errmsg;
+            return false;
+        }
+    }
+    stream->state = sub.state;
+    stream->bytes_left = parent_rem;
+    return true;
+}
+
+static bool ob_skip_value_depth(ob_istream_t *stream, uint8_t wt, bool in_collection,
+                                unsigned int depth) {
+    if (depth > OB_MAX_DEPTH) {
+        OB_RETURN_ERROR(stream, "nesting depth exceeded");
+    }
     switch (wt) {
     case OB_WIRE_UINT:
     case OB_WIRE_SINT: {
@@ -100,7 +190,20 @@ static bool ob_skip_value(ob_istream_t *stream, uint8_t wt) {
         return ob_varint_decode(stream, &dummy);
     }
     case OB_WIRE_BOOL_FALSE:
+        if (in_collection) {
+            uint8_t b = 0;
+            if (!ob_read(stream, &b, 1u)) {
+                return false;
+            }
+            if (b > 1u) {
+                OB_RETURN_ERROR(stream, "invalid bool byte");
+            }
+        }
+        return true;
     case OB_WIRE_BOOL_TRUE:
+        if (in_collection) {
+            OB_RETURN_ERROR(stream, "invalid WireBoolTrue in container");
+        }
         return true;
     case OB_WIRE_FIXED32:
     case OB_WIRE_SFIXED32:
@@ -110,28 +213,157 @@ static bool ob_skip_value(ob_istream_t *stream, uint8_t wt) {
     case OB_WIRE_SFIXED64:
     case OB_WIRE_FLOAT64:
         return ob_skip_bytes(stream, 8u);
-    case OB_WIRE_STRING:
-    case OB_WIRE_BYTES:
-    case OB_WIRE_SUBMSG:
-    case OB_WIRE_ARRAY:
-    case OB_WIRE_MAP:
+    case OB_WIRE_STRING: {
+        uint64_t blen = 0;
+        if (!ob_varint_decode(stream, &blen)) {
+            return false;
+        }
+        if (blen > (uint64_t)stream->bytes_left) {
+            OB_RETURN_ERROR(stream, "string length exceeds stream");
+        }
+        if (stream->callback == buf_read_callback) {
+            const uint8_t *src = (const uint8_t *)stream->state;
+            if (!ob_valid_utf8(src, (size_t)blen)) {
+                OB_RETURN_ERROR(stream, "invalid UTF-8");
+            }
+            stream->state = (void *)(src + (size_t)blen);
+            stream->bytes_left -= (size_t)blen;
+            return true;
+        }
+        ob_utf8_stream_t utf8 = {0u, 0x80u, 0xBFu};
+        size_t rem = (size_t)blen;
+        uint8_t chunk[32];
+        while (rem > 0u) {
+            size_t take = (rem < sizeof(chunk)) ? rem : sizeof(chunk);
+            if (!ob_read(stream, chunk, take)) {
+                return false;
+            }
+            if (!ob_utf8_stream_feed(&utf8, chunk, take)) {
+                OB_RETURN_ERROR(stream, "invalid UTF-8");
+            }
+            rem -= take;
+        }
+        if (utf8.rem != 0u) {
+            OB_RETURN_ERROR(stream, "invalid UTF-8");
+        }
+        return true;
+    }
+    case OB_WIRE_BYTES: {
+        uint64_t blen = 0;
+        if (!ob_varint_decode(stream, &blen)) {
+            return false;
+        }
+        if (blen > (uint64_t)stream->bytes_left) {
+            OB_RETURN_ERROR(stream, "bytes length exceeds stream");
+        }
+        return ob_skip_bytes(stream, (size_t)blen);
+    }
     case OB_WIRE_EXTENDED: {
         uint64_t blen = 0;
         if (!ob_varint_decode(stream, &blen)) {
             return false;
         }
-        uint64_t min_len = 0u;
-        if (wt == OB_WIRE_ARRAY) {
-            min_len = 2u;
-        } else if (wt == OB_WIRE_MAP) {
-            min_len = 3u;
-        } else if (wt == OB_WIRE_EXTENDED) {
-            min_len = 1u;
-        }
-        if (blen < min_len || blen > (uint64_t)stream->bytes_left) {
-            OB_RETURN_ERROR(stream, "length exceeds stream");
+        if (blen < 1u || blen > (uint64_t)stream->bytes_left) {
+            OB_RETURN_ERROR(stream, "extended length exceeds stream");
         }
         return ob_skip_bytes(stream, (size_t)blen);
+    }
+    case OB_WIRE_SUBMSG: {
+        uint64_t blen = 0;
+        if (!ob_varint_decode(stream, &blen)) {
+            return false;
+        }
+        if (blen > (uint64_t)stream->bytes_left) {
+            OB_RETURN_ERROR(stream, "submsg length exceeds stream");
+        }
+        return ob_skip_submsg_stream(stream, (size_t)blen, false, depth + 1u);
+    }
+    case OB_WIRE_ARRAY: {
+        if (depth + 1u > OB_MAX_DEPTH) {
+            OB_RETURN_ERROR(stream, "nesting depth exceeded");
+        }
+        uint64_t blen = 0;
+        if (!ob_varint_decode(stream, &blen)) {
+            return false;
+        }
+        if (blen < 2u || blen > (uint64_t)stream->bytes_left) {
+            OB_RETURN_ERROR(stream, "array length exceeds stream");
+        }
+        ob_istream_t sub;
+        sub.callback = stream->callback;
+        sub.state = stream->state;
+        sub.bytes_left = (size_t)blen;
+        sub.errmsg = NULL;
+        size_t parent_rem = stream->bytes_left - (size_t)blen;
+
+        uint8_t elem_wt = 0;
+        uint64_t count = 0;
+        if (!ob_read(&sub, &elem_wt, 1u) || !ob_varint_decode(&sub, &count)) {
+            stream->errmsg = sub.errmsg;
+            return false;
+        }
+        if (elem_wt > 15u || elem_wt == OB_WIRE_BOOL_TRUE) {
+            OB_RETURN_ERROR(stream, "invalid array element wire type");
+        }
+        if (count > (uint64_t)sub.bytes_left) {
+            OB_RETURN_ERROR(stream, "array count exceeds body");
+        }
+        for (uint64_t i = 0; i < count; i++) {
+            if (!ob_skip_value_depth(&sub, elem_wt, true, depth + 1u)) {
+                stream->errmsg = sub.errmsg;
+                return false;
+            }
+        }
+        if (sub.bytes_left != 0u) {
+            OB_RETURN_ERROR(stream, "trailing bytes in array");
+        }
+        stream->state = sub.state;
+        stream->bytes_left = parent_rem;
+        return true;
+    }
+    case OB_WIRE_MAP: {
+        if (depth + 1u > OB_MAX_DEPTH) {
+            OB_RETURN_ERROR(stream, "nesting depth exceeded");
+        }
+        uint64_t blen = 0;
+        if (!ob_varint_decode(stream, &blen)) {
+            return false;
+        }
+        if (blen < 3u || blen > (uint64_t)stream->bytes_left) {
+            OB_RETURN_ERROR(stream, "map length exceeds stream");
+        }
+        ob_istream_t sub;
+        sub.callback = stream->callback;
+        sub.state = stream->state;
+        sub.bytes_left = (size_t)blen;
+        sub.errmsg = NULL;
+        size_t parent_rem = stream->bytes_left - (size_t)blen;
+
+        uint8_t kv[2];
+        uint64_t count = 0;
+        if (!ob_read(&sub, kv, 2u) || !ob_varint_decode(&sub, &count)) {
+            stream->errmsg = sub.errmsg;
+            return false;
+        }
+        if (!ob_is_valid_map_key_wt(kv[0]) || kv[1] > 15u || kv[1] == OB_WIRE_BOOL_TRUE) {
+            OB_RETURN_ERROR(stream, "invalid map key/value wire type");
+        }
+        if (count > (uint64_t)sub.bytes_left / 2u) {
+            OB_RETURN_ERROR(stream, "map count exceeds body");
+        }
+        for (uint64_t i = 0; i < count; i++) {
+            if (!ob_skip_value_depth(&sub, kv[0], true, depth + 1u) ||
+                !ob_skip_value_depth(&sub, kv[1], true, depth + 1u)) {
+                stream->errmsg = sub.errmsg;
+                return false;
+            }
+        }
+        if (sub.bytes_left != 0u) {
+            OB_RETURN_ERROR(stream, "trailing bytes in map");
+        }
+        stream->state = sub.state;
+        stream->bytes_left = parent_rem;
+        return true;
     }
     default:
         OB_RETURN_ERROR(stream, "invalid wire type");
@@ -506,12 +738,6 @@ static void init_field_value(const ob_field_t *field, void *ptr) {
 }
 
 /* Incremental UTF-8 validator state for chunked string decoding. */
-typedef struct {
-    uint8_t rem;
-    uint8_t min_cont;
-    uint8_t max_cont;
-} ob_utf8_stream_t;
-
 static bool ob_utf8_stream_feed(ob_utf8_stream_t *st, const uint8_t *buf, size_t len) {
     for (size_t i = 0; i < len; i++) {
         uint8_t b = buf[i];
@@ -825,12 +1051,19 @@ static bool decode_msg_depth(ob_istream_t *stream, const ob_msgdesc_t *desc,
             OB_RETURN_ERROR(stream, "invalid field number");
         }
 
-        /* Silently skip Field #0 (SchemaMeta). */
+        /* Validate and skip Field #0 (SchemaMeta). */
         if (fnum == 0u) {
             if (wt != OB_WIRE_SUBMSG) {
                 OB_RETURN_ERROR(stream, "invalid Field #0 wire type");
             }
-            if (!ob_skip_value(stream, OB_WIRE_SUBMSG)) {
+            uint64_t f0_len = 0;
+            if (!ob_varint_decode(stream, &f0_len) || f0_len > (uint64_t)stream->bytes_left) {
+                if (stream->errmsg == NULL) {
+                    stream->errmsg = "Field #0 length exceeds stream";
+                }
+                return false;
+            }
+            if (!ob_skip_submsg_stream(stream, (size_t)f0_len, true, depth + 1u)) {
                 return false;
             }
             continue;
@@ -843,7 +1076,7 @@ static bool decode_msg_depth(ob_istream_t *stream, const ob_msgdesc_t *desc,
         }
 
         if (field == NULL) {
-            if (!ob_skip_value(stream, wt)) {
+            if (!ob_skip_value_depth(stream, wt, false, depth)) {
                 return false;
             }
             continue;
@@ -851,7 +1084,7 @@ static bool decode_msg_depth(ob_istream_t *stream, const ob_msgdesc_t *desc,
 
         if ((field->flags & OB_FLAG_MAP) != 0u) {
             if (wt != OB_WIRE_MAP) {
-                if (!ob_skip_value(stream, wt)) {
+                if (!ob_skip_value_depth(stream, wt, false, depth)) {
                     return false;
                 }
                 continue;
@@ -867,7 +1100,7 @@ static bool decode_msg_depth(ob_istream_t *stream, const ob_msgdesc_t *desc,
 
         if ((field->flags & OB_FLAG_REPEATED) != 0u) {
             if (wt != OB_WIRE_ARRAY) {
-                if (!ob_skip_value(stream, wt)) {
+                if (!ob_skip_value_depth(stream, wt, false, depth)) {
                     return false;
                 }
                 continue;
@@ -884,7 +1117,7 @@ static bool decode_msg_depth(ob_istream_t *stream, const ob_msgdesc_t *desc,
         /* Singular / Optional / Required / Oneof */
         if (field->wire_type == OB_WIRE_BOOL_FALSE) {
             if (wt != OB_WIRE_BOOL_FALSE && wt != OB_WIRE_BOOL_TRUE) {
-                if (!ob_skip_value(stream, wt)) {
+                if (!ob_skip_value_depth(stream, wt, false, depth)) {
                     return false;
                 }
                 continue;
@@ -905,7 +1138,7 @@ static bool decode_msg_depth(ob_istream_t *stream, const ob_msgdesc_t *desc,
         }
 
         if (wt != field->wire_type) {
-            if (!ob_skip_value(stream, wt)) {
+            if (!ob_skip_value_depth(stream, wt, false, depth)) {
                 return false;
             }
             continue;

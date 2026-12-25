@@ -122,6 +122,18 @@ func expectedCanonicalReencodeBlind(vec corpusValidVector) map[string]any {
 		delete(out, "field_14")
 		delete(out, "field_15")
 	}
+	if strings.HasSuffix(vec.Name, "_oneof_submsg_cleared_then_reopened") {
+		delete(out, "field_14")
+		if sub, ok := out["field_17"].(map[string]any); ok {
+			cleaned := make(map[string]any, len(sub))
+			for sk, sv := range sub {
+				if sk != "field_1" {
+					cleaned[sk] = sv
+				}
+			}
+			out["field_17"] = cleaned
+		}
+	}
 	return out
 }
 

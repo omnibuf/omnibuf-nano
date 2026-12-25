@@ -226,7 +226,7 @@ func appendUnknownFields(dst []byte) []byte {
 	// Unknown WireSubMsg
 	dst = writeTag(dst, 212, wire.WireSubMsg)
 	dst = wire.AppendVarint(dst, 2)
-	dst = append(dst, 0x11, 0x03) // dummy inner field
+	dst = append(dst, 0x21, 0x03) // field #1 WireUint = 1
 	// Unknown WireArray
 	dst = writeTag(dst, 213, wire.WireArray)
 	dst = wire.EncodeUintArr(dst, []uint32{1, 2, 3})

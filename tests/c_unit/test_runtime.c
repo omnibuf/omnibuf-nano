@@ -321,11 +321,11 @@ static void test_skip_field0_and_unknowns(void) {
     uint8_t buf[256];
     ob_ostream_t os = ob_ostream_from_buffer(buf, sizeof(buf));
 
-    /* Field #0 (SchemaMeta, WireSubMsg = 12) */
+    /* Field #0 (SchemaMeta, WireSubMsg = 12): type_name = "Sub" (field #1, WireString) */
     assert(ob_write_tag(&os, 0u, OB_WIRE_SUBMSG));
     assert(ob_varint_encode(&os, 5u));
-    const uint8_t fake_meta[5] = {0x01u, 0x02u, 0x03u, 0x04u, 0x05u};
-    assert(ob_write(&os, fake_meta, 5u));
+    const uint8_t valid_meta[5] = {0x35u, 0x07u, 'S', 'u', 'b'};
+    assert(ob_write(&os, valid_meta, 5u));
 
     /* Unknown fields of every wire type (tags 99..114) */
     assert(ob_write_tag(&os, 99u, OB_WIRE_UINT));
@@ -1184,6 +1184,34 @@ static void test_init_defaults_and_replace_mode(void) {
     assert(strcmp(dec.child.tag, "def") == 0);
 }
 
+static void test_skip_validation_and_buffer_sizing(void) {
+    /* 1. Unknown WireString with invalid UTF-8 must be rejected. */
+    const uint8_t bad_unknown_str[] = {0xEA, 0x18, 0x03, 0xFF};
+    AllMsg dst;
+    ob_istream_t is = ob_istream_from_buffer(bad_unknown_str, sizeof(bad_unknown_str));
+    assert(!ob_decode(&is, &AllMsg_msg, &dst));
+
+    /* 2. Unknown WireArray(WireBoolFalse) with byte 0x02 must be rejected. */
+    const uint8_t bad_unknown_bool_arr[] = {0xF6, 0x18, 0x07, 0x02, 0x03, 0x02};
+    is = ob_istream_from_buffer(bad_unknown_bool_arr, sizeof(bad_unknown_bool_arr));
+    assert(!ob_decode(&is, &AllMsg_msg, &dst));
+
+    /* 3. Unknown WireMap<WireUint, WireBoolFalse> with bool value 0xFF must be rejected. */
+    const uint8_t bad_unknown_map_bool[] = {0xFA, 0x18, 0x0B, 0x00, 0x02, 0x03, 0x01, 0xFF};
+    is = ob_istream_from_buffer(bad_unknown_map_bool, sizeof(bad_unknown_map_bool));
+    assert(!ob_decode(&is, &AllMsg_msg, &dst));
+
+    /* 4. Nested Field #0 inside Field #0 must be rejected. */
+    const uint8_t nested_field0[] = {0x19, 0x05, 0x19, 0x01};
+    is = ob_istream_from_buffer(nested_field0, sizeof(nested_field0));
+    assert(!ob_decode(&is, &AllMsg_msg, &dst));
+
+    /* 5. Field #0 with wrong wire type on field #1 (type_name as WireUint) must be rejected. */
+    const uint8_t bad_field0_wt[] = {0x19, 0x05, 0x21, 0x03};
+    is = ob_istream_from_buffer(bad_field0_wt, sizeof(bad_field0_wt));
+    assert(!ob_decode(&is, &AllMsg_msg, &dst));
+}
+
 int main(void) {
     test_varint_boundaries();
     test_zigzag();
@@ -1194,6 +1222,7 @@ int main(void) {
     test_map_duplicate_keys();
     test_optional_explicit_presence_all_types();
     test_init_defaults_and_replace_mode();
+    test_skip_validation_and_buffer_sizing();
     printf("All C99 runtime unit tests passed!\n");
     return 0;
 }

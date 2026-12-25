@@ -14,6 +14,8 @@ github.com/omnibuf/omnibuf-go/omnibufproto v0.2.11 h1:YrFdoZbUCuyZq3uPOBVKSkT21H
 github.com/omnibuf/omnibuf-go/omnibufproto v0.2.11/go.mod h1:PveefP5rGC9KU85BlRVPwaeEnLe6hZEjPW/Y9AehwEI=
 github.com/omnibuf/omnibuf-go/omnibufproto v0.2.14 h1:KuYtIgZIApVsxrFS28Wq0GVtRgmM2OMO8jRXbes6TSc=
 github.com/omnibuf/omnibuf-go/omnibufproto v0.2.14/go.mod h1:WwH6Mb+7UT7NGyA0nuen0kJhS9z2nbF2a32Bnv2Gjhs=
+github.com/omnibuf/omnibuf-go/omnibufproto v0.2.15 h1:lV21wS2k8/GHn++zAS+QUMGFSp2IYS30EpZz1BqJWq8=
+github.com/omnibuf/omnibuf-go/omnibufproto v0.2.15/go.mod h1:WwH6Mb+7UT7NGyA0nuen0kJhS9z2nbF2a32Bnv2Gjhs=
 github.com/pmezard/go-difflib v1.0.0 h1:4DBwDE0NGyQoBHbLQYPwSUPoCMWR5BEzIk/f1lZbAQM=
 github.com/pmezard/go-difflib v1.0.0/go.mod h1:iKH77koFhYxTK1pcRnkKkqfTogsbg7gZNVY4sRDYZ/4=
 github.com/stretchr/testify v1.9.0 h1:HtqpIVDClZ4nwg75+f6Lvsy/wHu+3BoSGCbBAcpTsTg=

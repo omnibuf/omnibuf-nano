@@ -128,41 +128,52 @@ static bool encode_msg_depth(ob_ostream_t *stream, const ob_msgdesc_t *desc,
 static bool buf_begin_container(ob_ostream_t *stream, uint8_t **len_ptr_out, size_t *start_out) {
     *len_ptr_out = (uint8_t *)stream->state;
     *start_out = stream->bytes_written;
-    const uint8_t zeros[2] = {0u, 0u};
-    return ob_write(stream, zeros, 2u);
+    const uint8_t zero = 0u;
+    return ob_write(stream, &zero, 1u);
 }
 
 static bool buf_end_container(ob_ostream_t *stream, uint8_t *len_ptr, size_t start_written) {
-    size_t body_len = stream->bytes_written - (start_written + 2u);
+    size_t body_len = stream->bytes_written - (start_written + 1u);
+    if (body_len <= 127u) {
+        len_ptr[0] = (uint8_t)((body_len << 1) | 1u);
+        return true;
+    }
     if (body_len <= 16383u) {
+        if (stream->bytes_written > stream->max_size ||
+            (stream->max_size - stream->bytes_written) < 1u) {
+            OB_RETURN_ERROR(stream, "stream full");
+        }
+        memmove(len_ptr + 2u, len_ptr + 1u, body_len);
         uint16_t u = (uint16_t)(((uint16_t)body_len << 2) | 2u);
         len_ptr[0] = (uint8_t)(u & 0xFFu);
         len_ptr[1] = (uint8_t)((u >> 8) & 0xFFu);
+        stream->state = (uint8_t *)stream->state + 1u;
+        stream->bytes_written += 1u;
         return true;
     }
 #if SIZE_MAX > 536870911UL
     if (body_len <= 536870911UL) {
 #endif
         if (stream->bytes_written > stream->max_size ||
-            (stream->max_size - stream->bytes_written) < 2u) {
+            (stream->max_size - stream->bytes_written) < 3u) {
             OB_RETURN_ERROR(stream, "stream full");
         }
-        memmove(len_ptr + 4u, len_ptr + 2u, body_len);
+        memmove(len_ptr + 4u, len_ptr + 1u, body_len);
         uint32_t u = (uint32_t)(((uint32_t)body_len << 3) | 4u);
         len_ptr[0] = (uint8_t)(u & 0xFFu);
         len_ptr[1] = (uint8_t)((u >> 8) & 0xFFu);
         len_ptr[2] = (uint8_t)((u >> 16) & 0xFFu);
         len_ptr[3] = (uint8_t)((u >> 24) & 0xFFu);
-        stream->state = (uint8_t *)stream->state + 2u;
-        stream->bytes_written += 2u;
+        stream->state = (uint8_t *)stream->state + 3u;
+        stream->bytes_written += 3u;
         return true;
 #if SIZE_MAX > 536870911UL
     }
     if (stream->bytes_written > stream->max_size ||
-        (stream->max_size - stream->bytes_written) < 7u) {
+        (stream->max_size - stream->bytes_written) < 8u) {
         OB_RETURN_ERROR(stream, "stream full");
     }
-    memmove(len_ptr + 9u, len_ptr + 2u, body_len);
+    memmove(len_ptr + 9u, len_ptr + 1u, body_len);
     uint64_t v = (uint64_t)body_len;
     len_ptr[0] = 0x00u;
     len_ptr[1] = (uint8_t)(v & 0xFFu);
@@ -173,8 +184,8 @@ static bool buf_end_container(ob_ostream_t *stream, uint8_t *len_ptr, size_t sta
     len_ptr[6] = (uint8_t)((v >> 40) & 0xFFu);
     len_ptr[7] = (uint8_t)((v >> 48) & 0xFFu);
     len_ptr[8] = (uint8_t)((v >> 56) & 0xFFu);
-    stream->state = (uint8_t *)stream->state + 7u;
-    stream->bytes_written += 7u;
+    stream->state = (uint8_t *)stream->state + 8u;
+    stream->bytes_written += 8u;
     return true;
 #endif
 }

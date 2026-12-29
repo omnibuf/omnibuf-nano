@@ -349,10 +349,27 @@ int main(int argc, char **argv) {
 				}
 				cWire := stdout.Bytes()
 
-				// Empty and full_and_open_enum vectors must match wire_hex byte-for-byte.
-				if strings.HasSuffix(vec.Name, "_empty") || strings.HasSuffix(vec.Name, "_full_and_open_enum") {
+				// Empty vectors must match wire_hex byte-for-byte; full_and_open_enum emits minimal
+				// canonical 1-byte container varints (<= Go's 2-byte overlong container lengths)
+				// and must be byte-for-byte idempotent on a second C99 round-trip.
+				if strings.HasSuffix(vec.Name, "_empty") {
 					if !bytes.Equal(cWire, wireIn) {
 						t.Fatalf("wire mismatch for %s:\ngot:  %x\nwant: %x", vec.Name, cWire, wireIn)
+					}
+				} else if strings.HasSuffix(vec.Name, "_full_and_open_enum") {
+					if len(cWire) == 0 || len(cWire) > len(wireIn) {
+						t.Fatalf("unexpected wire length for %s: got %d, corpus %d", vec.Name, len(cWire), len(wireIn))
+					}
+					cmd2 := exec.Command(cBin, vec.Schema)
+					cmd2.Stdin = bytes.NewReader(cWire)
+					var stdout2, stderr2 bytes.Buffer
+					cmd2.Stdout = &stdout2
+					cmd2.Stderr = &stderr2
+					if err := cmd2.Run(); err != nil {
+						t.Fatalf("C99 second round-trip failed for %s: %v\nstderr: %s", vec.Name, err, stderr2.String())
+					}
+					if !bytes.Equal(stdout2.Bytes(), cWire) {
+						t.Fatalf("C99 encode not idempotent for %s:\nfirst:  %x\nsecond: %x", vec.Name, cWire, stdout2.Bytes())
 					}
 				}
 

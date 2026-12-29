@@ -120,6 +120,74 @@ static bool ob_skip_value_depth(ob_istream_t *stream, uint8_t wt, bool in_collec
                                 unsigned int depth);
 
 static bool ob_skip_submsg_stream(ob_istream_t *stream, size_t blen, bool is_schema_meta,
+                                  unsigned int depth);
+
+static bool ob_skip_schema_meta_map(ob_istream_t *stream, uint8_t expected_val_wt,
+                                    bool val_is_schema_meta, unsigned int depth) {
+    if (depth + 1u > OB_MAX_DEPTH) {
+        OB_RETURN_ERROR(stream, "nesting depth exceeded");
+    }
+    uint64_t blen = 0;
+    if (!ob_varint_decode(stream, &blen)) {
+        return false;
+    }
+    if (blen < 3u || blen > (uint64_t)stream->bytes_left) {
+        OB_RETURN_ERROR(stream, "SchemaMeta map length exceeds stream");
+    }
+    ob_istream_t sub;
+    sub.callback = stream->callback;
+    sub.state = stream->state;
+    sub.bytes_left = (size_t)blen;
+    sub.errmsg = NULL;
+    size_t parent_rem = stream->bytes_left - (size_t)blen;
+
+    uint8_t kv[2];
+    uint64_t count = 0;
+    if (!ob_read(&sub, kv, 2u) || !ob_varint_decode(&sub, &count)) {
+        stream->errmsg = sub.errmsg;
+        return false;
+    }
+    if (kv[0] != OB_WIRE_UINT || kv[1] != expected_val_wt) {
+        OB_RETURN_ERROR(stream, "invalid SchemaMeta map wire types");
+    }
+    if ((count == 0u && sub.bytes_left != 0u) || count > (uint64_t)sub.bytes_left / 2u) {
+        OB_RETURN_ERROR(stream, "SchemaMeta map count exceeds body");
+    }
+    for (uint64_t i = 0; i < count; i++) {
+        uint64_t knum = 0;
+        if (!ob_varint_decode(&sub, &knum)) {
+            stream->errmsg = sub.errmsg;
+            return false;
+        }
+        if (knum == 0u || knum > OB_MAX_FIELD_NUM) {
+            OB_RETURN_ERROR(stream, "SchemaMeta field key out of range");
+        }
+        if (val_is_schema_meta) {
+            uint64_t clen = 0;
+            if (!ob_varint_decode(&sub, &clen) || clen > (uint64_t)sub.bytes_left) {
+                stream->errmsg = sub.errmsg != NULL ? sub.errmsg : "SchemaMeta child length exceeds stream";
+                return false;
+            }
+            if (!ob_skip_submsg_stream(&sub, (size_t)clen, true, depth + 2u)) {
+                stream->errmsg = sub.errmsg;
+                return false;
+            }
+        } else {
+            if (!ob_skip_value_depth(&sub, OB_WIRE_STRING, true, depth + 1u)) {
+                stream->errmsg = sub.errmsg;
+                return false;
+            }
+        }
+    }
+    if (sub.bytes_left != 0u) {
+        OB_RETURN_ERROR(stream, "trailing bytes in SchemaMeta map");
+    }
+    stream->state = sub.state;
+    stream->bytes_left = parent_rem;
+    return true;
+}
+
+static bool ob_skip_submsg_stream(ob_istream_t *stream, size_t blen, bool is_schema_meta,
                                   unsigned int depth) {
     if (depth > OB_MAX_DEPTH) {
         OB_RETURN_ERROR(stream, "nesting depth exceeded");
@@ -164,8 +232,25 @@ static bool ob_skip_submsg_stream(ob_istream_t *stream, size_t blen, bool is_sch
             if (fnum == 1u && fwt != OB_WIRE_STRING) {
                 OB_RETURN_ERROR(stream, "SchemaMeta type_name must be WireString");
             }
-            if ((fnum == 2u || fnum == 3u) && fwt != OB_WIRE_MAP) {
-                OB_RETURN_ERROR(stream, "SchemaMeta map field must be WireMap");
+            if (fnum == 2u) {
+                if (fwt != OB_WIRE_MAP) {
+                    OB_RETURN_ERROR(stream, "SchemaMeta fields must be WireMap");
+                }
+                if (!ob_skip_schema_meta_map(&sub, OB_WIRE_STRING, false, depth)) {
+                    stream->errmsg = sub.errmsg;
+                    return false;
+                }
+                continue;
+            }
+            if (fnum == 3u) {
+                if (fwt != OB_WIRE_MAP) {
+                    OB_RETURN_ERROR(stream, "SchemaMeta children must be WireMap");
+                }
+                if (!ob_skip_schema_meta_map(&sub, OB_WIRE_SUBMSG, true, depth)) {
+                    stream->errmsg = sub.errmsg;
+                    return false;
+                }
+                continue;
             }
         }
         if (!ob_skip_value_depth(&sub, fwt, false, depth)) {
@@ -884,6 +969,10 @@ static bool find_existing_map_key(ob_istream_t *sub, const ob_field_t *kfield,
         return true;
     }
 
+    if (kfield->wire_type == OB_WIRE_BYTES || !ob_is_valid_map_key_wt(kfield->wire_type)) {
+        OB_RETURN_ERROR(sub, "invalid map key wire type");
+    }
+
     if (kfield->data_size <= sizeof(uint64_t)) {
         uint64_t key_buf = 0u;
         if (!decode_payload(sub, kfield, &key_buf, depth)) {
@@ -931,7 +1020,8 @@ static bool decode_map_field(ob_istream_t *stream, const ob_field_t *field,
         stream->errmsg = sub.errmsg;
         return false;
     }
-    if (header[0] != kfield->wire_type || header[1] != vfield->wire_type) {
+    if (!ob_is_valid_map_key_wt(header[0]) || header[0] != kfield->wire_type ||
+        header[1] != vfield->wire_type) {
         OB_RETURN_ERROR(stream, "map wire type mismatch");
     }
 

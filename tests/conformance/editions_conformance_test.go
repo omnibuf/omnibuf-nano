@@ -493,8 +493,12 @@ int main(void) {
 			t.Fatalf("delim_rt failed: %v\nstderr: %s", err, stderr.String())
 		}
 		cWire := stdout.Bytes()
-		if !bytes.Equal(goWire, cWire) {
-			t.Fatalf("DELIMITED C99 wire bytes differ from Go LENGTH_PREFIXED wire bytes:\ngo: %x\nc:  %x", goWire, cWire)
+		if len(cWire) == 0 || cWire[0] != byte(((1<<4)|wire.WireSubMsg)<<1|1) {
+			t.Fatalf("DELIMITED C99 output did not use WireSubMsg tag 0x39: %x", cWire)
+		}
+		if len(cWire) > len(goWire) {
+			t.Fatalf("canonical C99 wire bytes (%dB) unexpectedly larger than Go (%dB):\ngo: %x\nc:  %x",
+				len(cWire), len(goWire), goWire, cWire)
 		}
 
 		decoded := dynamicpb.NewMessage(md)
@@ -503,6 +507,13 @@ int main(void) {
 		}
 		if !proto.Equal(orig, decoded) {
 			t.Fatalf("DELIMITED roundtrip mismatch:\norig:    %v\ndecoded: %v", orig, decoded)
+		}
+		goWire2, err := (omnibufproto.MarshalOptions{Deterministic: true}).Marshal(decoded)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(goWire, goWire2) {
+			t.Fatalf("re-marshaled Go wire bytes differ:\norig: %x\nrt:   %x", goWire, goWire2)
 		}
 	})
 

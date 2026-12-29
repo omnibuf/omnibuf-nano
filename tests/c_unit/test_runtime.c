@@ -1210,6 +1210,244 @@ static void test_skip_validation_and_buffer_sizing(void) {
     const uint8_t bad_field0_wt[] = {0x19, 0x05, 0x21, 0x03};
     is = ob_istream_from_buffer(bad_field0_wt, sizeof(bad_field0_wt));
     assert(!ob_decode(&is, &AllMsg_msg, &dst));
+
+    /* 6. Field #0 with wrong wire types on Field #2 (fields map) or Field #3 (children map). */
+    {
+        /* Field #2: WireMap<WireString, WireString> instead of WireUint->WireString */
+        const uint8_t bad_f2_wt[] = {0x19, 0x0B, 0x5D, 0x07, OB_WIRE_STRING, OB_WIRE_STRING, 0x01};
+        is = ob_istream_from_buffer(bad_f2_wt, sizeof(bad_f2_wt));
+        assert(!ob_decode(&is, &AllMsg_msg, &dst));
+
+        /* Field #2: WireMap<WireUint, WireUint> instead of WireUint->WireString */
+        const uint8_t bad_f2_val[] = {0x19, 0x0B, 0x5D, 0x07, OB_WIRE_UINT, OB_WIRE_UINT, 0x01};
+        is = ob_istream_from_buffer(bad_f2_val, sizeof(bad_f2_val));
+        assert(!ob_decode(&is, &AllMsg_msg, &dst));
+
+        /* Field #2 with key = 0 (invalid field number) */
+        const uint8_t bad_f2_key0[] = {
+            0x19, 0x0F, 0x5D, 0x0B, OB_WIRE_UINT, OB_WIRE_STRING, 0x03, 0x01, 0x01
+        };
+        is = ob_istream_from_buffer(bad_f2_key0, sizeof(bad_f2_key0));
+        assert(!ob_decode(&is, &AllMsg_msg, &dst));
+
+        /* Field #3: WireMap<WireUint, WireString> instead of WireUint->WireSubMsg */
+        const uint8_t bad_f3_wt[] = {0x19, 0x0B, 0x7D, 0x07, OB_WIRE_UINT, OB_WIRE_STRING, 0x01};
+        is = ob_istream_from_buffer(bad_f3_wt, sizeof(bad_f3_wt));
+        assert(!ob_decode(&is, &AllMsg_msg, &dst));
+
+        /* Field #3 child SchemaMeta containing nested Field #0 (0x19 0x01) must fail */
+        const uint8_t bad_f3_nested_f0[] = {
+            0x19, 0x17,             /* Field #0, len=11 */
+            0x7D, 0x13,             /* Field #3 WireMap, len=9 */
+            OB_WIRE_UINT, OB_WIRE_SUBMSG, 0x03, /* count=1 */
+            0x03,                   /* key=1 */
+            0x05, 0x19, 0x01        /* child len=2, nested Field #0 len=0 */
+        };
+        is = ob_istream_from_buffer(bad_f3_nested_f0, sizeof(bad_f3_nested_f0));
+        assert(!ob_decode(&is, &AllMsg_msg, &dst));
+
+        /* Field #3 child SchemaMeta with invalid Field #1 wire type (WireUint) must fail */
+        const uint8_t bad_f3_child_f1[] = {
+            0x19, 0x17,
+            0x7D, 0x13,
+            OB_WIRE_UINT, OB_WIRE_SUBMSG, 0x03,
+            0x03,
+            0x05, 0x21, 0x03
+        };
+        is = ob_istream_from_buffer(bad_f3_child_f1, sizeof(bad_f3_child_f1));
+        assert(!ob_decode(&is, &AllMsg_msg, &dst));
+
+        /* Valid Field #0 with Field #1 + Field #2 + Field #3 valid child must succeed */
+        const uint8_t ok_f0[] = {
+            0x19, 0x2B,             /* Field #0, len=21 (3 + 8 + 10) */
+            0x35, 0x03, 'A',        /* Field #1 type_name="A" (3B) */
+            0x5D, 0x0D, OB_WIRE_UINT, OB_WIRE_STRING, 0x03, 0x03, 0x03, 'x', /* Field #2 (len=6, total 8B) */
+            0x7D, 0x11, OB_WIRE_UINT, OB_WIRE_SUBMSG, 0x03, 0x03, 0x07, 0x35, 0x03, 'B' /* Field #3 (len=8, total 10B) */
+        };
+        is = ob_istream_from_buffer(ok_f0, sizeof(ok_f0));
+        assert(ob_decode(&is, &AllMsg_msg, &dst));
+    }
+
+    /* 7. Hand-crafted non-fixed OB_WIRE_BYTES map key (data_size=8) must be rejected safely */
+    {
+        typedef struct {
+            struct { uint16_t size; uint8_t bytes[8]; } key;
+            uint32_t value;
+        } BadBytesKeyEntry;
+        static const ob_field_t bbke_fields[] = {
+            {1u, OB_WIRE_BYTES, OB_FLAG_SINGULAR, offsetof(BadBytesKeyEntry, key),   0u, 8u,               1u, NULL},
+            {2u, OB_WIRE_UINT,  OB_FLAG_SINGULAR, offsetof(BadBytesKeyEntry, value), 0u, sizeof(uint32_t), 1u, NULL}
+        };
+        static const ob_msgdesc_t bbke_desc = {bbke_fields, 2u, sizeof(BadBytesKeyEntry), NULL};
+
+        typedef struct {
+            uint16_t m_count;
+            BadBytesKeyEntry m[1];
+        } BadBytesKeyMsg;
+        static const ob_field_t bbkm_fields[] = {
+            {1u, OB_WIRE_MAP, OB_FLAG_MAP, offsetof(BadBytesKeyMsg, m), offsetof(BadBytesKeyMsg, m_count), sizeof(BadBytesKeyEntry), 1u, &bbke_desc}
+        };
+        static const ob_msgdesc_t bbkm_desc = {bbkm_fields, 1u, sizeof(BadBytesKeyMsg), NULL};
+
+        /* WireMap claiming OB_WIRE_BYTES keys with 2 entries into max_count=1 */
+        const uint8_t wire[] = {
+            0x3D, 0x19,
+            OB_WIRE_BYTES, OB_WIRE_UINT, 0x05,
+            0x03, 'a', 0x03,
+            0x03, 'b', 0x05
+        };
+        BadBytesKeyMsg bm;
+        memset(&bm, 0, sizeof(bm));
+        is = ob_istream_from_buffer(wire, sizeof(wire));
+        assert(!ob_decode(&is, &bbkm_desc, &bm));
+        assert(is.errmsg != NULL);
+    }
+}
+
+typedef struct {
+    uint8_t *buf;
+    size_t cap;
+    size_t pos;
+} test_cb_sink_t;
+
+static bool test_cb_write(ob_ostream_t *stream, const uint8_t *buf, size_t count) {
+    test_cb_sink_t *sink = (test_cb_sink_t *)stream->state;
+    if (count > sink->cap - sink->pos) {
+        return false;
+    }
+    memcpy(sink->buf + sink->pos, buf, count);
+    sink->pos += count;
+    return true;
+}
+
+static void assert_exact_size_and_cb_parity(const ob_msgdesc_t *desc, const void *msg) {
+    size_t exact = 0u;
+    assert(ob_get_encoded_size(&exact, desc, msg));
+    assert(exact > 0u);
+
+    uint8_t *buf_exact = (uint8_t *)malloc(exact);
+    uint8_t *buf_cb = (uint8_t *)malloc(exact);
+    assert(buf_exact != NULL && buf_cb != NULL);
+
+    /* 1. Buffer sized to exact ob_get_encoded_size must succeed. */
+    ob_ostream_t os = ob_ostream_from_buffer(buf_exact, exact);
+    assert(ob_encode(&os, desc, msg));
+    assert(os.bytes_written == exact);
+
+    /* 2. Custom callback stream must produce byte-for-byte identical canonical output. */
+    test_cb_sink_t sink = {buf_cb, exact, 0u};
+    ob_ostream_t cb_os = {test_cb_write, &sink, exact, 0u, NULL};
+    assert(ob_encode(&cb_os, desc, msg));
+    assert(cb_os.bytes_written == exact);
+    assert(sink.pos == exact);
+    assert(memcmp(buf_exact, buf_cb, exact) == 0);
+
+    /* 3. Buffer of size exact - 1 must fail cleanly with "stream full". */
+    uint8_t *buf_short = (uint8_t *)malloc(exact - 1u);
+    assert(buf_short != NULL);
+    ob_ostream_t os_short = ob_ostream_from_buffer(buf_short, exact - 1u);
+    assert(!ob_encode(&os_short, desc, msg));
+    assert(os_short.errmsg != NULL);
+
+    free(buf_short);
+    free(buf_cb);
+    free(buf_exact);
+}
+
+static void test_exact_size_buffer_and_canonical_containers(void) {
+    /* Case 1: Nested submessages, arrays, and maps <= 127 bytes (1-byte canonical lengths). */
+    {
+        AllMsg m;
+        memset(&m, 0, sizeof(m));
+        m.has_sub = true;
+        m.sub.id = 42;
+        strcpy(m.sub.label, "tiny");
+        m.nums_count = 3u;
+        m.nums[0] = 1u;
+        m.nums[1] = 2u;
+        m.nums[2] = 3u;
+        m.subs_count = 2u;
+        m.subs[0].id = 10;
+        strcpy(m.subs[0].label, "a");
+        m.subs[1].id = 20;
+        strcpy(m.subs[1].label, "b");
+        m.kv_count = 2u;
+        strcpy(m.kv[0].key, "k1");
+        m.kv[0].value = 100u;
+        strcpy(m.kv[1].key, "k2");
+        m.kv[1].value = 200u;
+
+        assert_exact_size_and_cb_parity(&AllMsg_msg, &m);
+    }
+
+    /* Case 2: Container > 127 bytes and <= 16383 bytes (2-byte length shift + nested small). */
+    {
+        typedef struct {
+            uint16_t items_count;
+            uint32_t items[200];
+        } MedInner;
+        static const ob_field_t med_inner_fields[] = {
+            {1u, OB_WIRE_FIXED32, OB_FLAG_REPEATED, offsetof(MedInner, items), offsetof(MedInner, items_count), sizeof(uint32_t), 200u, NULL}
+        };
+        static const ob_msgdesc_t med_inner_desc = {med_inner_fields, 1u, sizeof(MedInner), NULL};
+
+        typedef struct {
+            bool has_sub;
+            MedInner sub;
+            bool has_tiny;
+            SubMsg tiny;
+        } MedOuter;
+        static const ob_field_t med_outer_fields[] = {
+            {1u, OB_WIRE_SUBMSG, OB_FLAG_OPTIONAL, offsetof(MedOuter, sub),  offsetof(MedOuter, has_sub),  sizeof(MedInner), 1u, &med_inner_desc},
+            {2u, OB_WIRE_SUBMSG, OB_FLAG_OPTIONAL, offsetof(MedOuter, tiny), offsetof(MedOuter, has_tiny), sizeof(SubMsg),   1u, &SubMsg_msg}
+        };
+        static const ob_msgdesc_t med_outer_desc = {med_outer_fields, 2u, sizeof(MedOuter), NULL};
+
+        MedOuter m;
+        memset(&m, 0, sizeof(m));
+        m.has_sub = true;
+        m.sub.items_count = 64u; /* 64 * 4 = 256 bytes > 127 */
+        for (uint16_t i = 0u; i < 64u; i++) {
+            m.sub.items[i] = (uint32_t)i * 7u;
+        }
+        m.has_tiny = true;
+        m.tiny.id = 9;
+        strcpy(m.tiny.label, "small");
+
+        assert_exact_size_and_cb_parity(&med_outer_desc, &m);
+    }
+
+    /* Case 3: Container > 16383 bytes (4-byte length shift + nested 2-byte container). */
+    {
+        typedef struct {
+            uint16_t words_count;
+            uint32_t words[4200];
+        } BigInner;
+        static const ob_field_t big_inner_fields[] = {
+            {1u, OB_WIRE_FIXED32, OB_FLAG_REPEATED, offsetof(BigInner, words), offsetof(BigInner, words_count), sizeof(uint32_t), 4200u, NULL}
+        };
+        static const ob_msgdesc_t big_inner_desc = {big_inner_fields, 1u, sizeof(BigInner), NULL};
+
+        typedef struct {
+            bool has_big;
+            BigInner big;
+        } BigOuter;
+        static const ob_field_t big_outer_fields[] = {
+            {1u, OB_WIRE_SUBMSG, OB_FLAG_OPTIONAL, offsetof(BigOuter, big), offsetof(BigOuter, has_big), sizeof(BigInner), 1u, &big_inner_desc}
+        };
+        static const ob_msgdesc_t big_outer_desc = {big_outer_fields, 1u, sizeof(BigOuter), NULL};
+
+        BigOuter *m = (BigOuter *)calloc(1u, sizeof(BigOuter));
+        assert(m != NULL);
+        m->has_big = true;
+        m->big.words_count = 4200u; /* 4200 * 4 = 16800 bytes > 16383 */
+        for (uint16_t i = 0u; i < 4200u; i++) {
+            m->big.words[i] = (uint32_t)i;
+        }
+
+        assert_exact_size_and_cb_parity(&big_outer_desc, m);
+        free(m);
+    }
 }
 
 int main(void) {
@@ -1223,6 +1461,7 @@ int main(void) {
     test_optional_explicit_presence_all_types();
     test_init_defaults_and_replace_mode();
     test_skip_validation_and_buffer_sizing();
+    test_exact_size_buffer_and_canonical_containers();
     printf("All C99 runtime unit tests passed!\n");
     return 0;
 }

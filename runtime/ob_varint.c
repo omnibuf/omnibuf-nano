@@ -1,33 +1,18 @@
 #include "ob_varint.h"
+#include "ob_varint_inline.h"
 #include "ob_encode.h"
 #include "ob_decode.h"
 
 uint64_t ob_zigzag_encode(int64_t n) {
-    /* Avoid UB from left-shifting negative signed integers in C99. */
-    uint64_t u = (uint64_t)n;
-    uint64_t mask = (n < 0) ? UINT64_MAX : 0u;
-    return (u << 1) ^ mask;
+    return ob_zigzag_encode_inline(n);
 }
 
 int64_t ob_zigzag_decode(uint64_t u) {
-    /* Avoid UB/implementation-defined cast on INT64_MIN. */
-    if ((u & 1u) != 0u) {
-        return -(int64_t)(u >> 1) - 1;
-    }
-    return (int64_t)(u >> 1);
+    return ob_zigzag_decode_inline(u);
 }
 
 size_t ob_varint_size(uint64_t v) {
-    if (v <= 127u) {
-        return 1u;
-    }
-    if (v <= 16383u) {
-        return 2u;
-    }
-    if (v <= 536870911UL) {
-        return 4u;
-    }
-    return 9u;
+    return ob_varint_size_inline(v);
 }
 
 bool ob_varint_encode(ob_ostream_t *stream, uint64_t v) {
@@ -35,37 +20,11 @@ bool ob_varint_encode(ob_ostream_t *stream, uint64_t v) {
     size_t len;
 
     if (stream->callback == NULL) {
-        return ob_write(stream, NULL, ob_varint_size(v));
+        return ob_write(stream, NULL, ob_varint_size_inline(v));
     }
 
-    if (v <= 127u) {
-        buf[0] = (uint8_t)((v << 1) | 1u);
-        len = 1u;
-    } else if (v <= 16383u) {
-        uint16_t u = (uint16_t)((v << 2) | 2u);
-        buf[0] = (uint8_t)(u & 0xFFu);
-        buf[1] = (uint8_t)((u >> 8) & 0xFFu);
-        len = 2u;
-    } else if (v <= 536870911UL) {
-        uint32_t u = (uint32_t)((v << 3) | 4u);
-        buf[0] = (uint8_t)(u & 0xFFu);
-        buf[1] = (uint8_t)((u >> 8) & 0xFFu);
-        buf[2] = (uint8_t)((u >> 16) & 0xFFu);
-        buf[3] = (uint8_t)((u >> 24) & 0xFFu);
-        len = 4u;
-    } else {
-        buf[0] = 0x00u;
-        buf[1] = (uint8_t)(v & 0xFFu);
-        buf[2] = (uint8_t)((v >> 8) & 0xFFu);
-        buf[3] = (uint8_t)((v >> 16) & 0xFFu);
-        buf[4] = (uint8_t)((v >> 24) & 0xFFu);
-        buf[5] = (uint8_t)((v >> 32) & 0xFFu);
-        buf[6] = (uint8_t)((v >> 40) & 0xFFu);
-        buf[7] = (uint8_t)((v >> 48) & 0xFFu);
-        buf[8] = (uint8_t)((v >> 56) & 0xFFu);
-        len = 9u;
-    }
-
+    uint8_t *end = ob_varint_encode_buf_unchecked(buf, v);
+    len = (size_t)(end - buf);
     return ob_write(stream, buf, len);
 }
 
@@ -105,15 +64,7 @@ bool ob_varint_decode(ob_istream_t *stream, uint64_t *out) {
         if (!ob_read(stream, rest, 8u)) {
             return false;
         }
-        uint64_t u = (uint64_t)rest[0]
-                   | ((uint64_t)rest[1] << 8)
-                   | ((uint64_t)rest[2] << 16)
-                   | ((uint64_t)rest[3] << 24)
-                   | ((uint64_t)rest[4] << 32)
-                   | ((uint64_t)rest[5] << 40)
-                   | ((uint64_t)rest[6] << 48)
-                   | ((uint64_t)rest[7] << 56);
-        *out = u;
+        *out = ob_load_le64(rest);
         return true;
     }
 
@@ -123,6 +74,18 @@ bool ob_varint_decode(ob_istream_t *stream, uint64_t *out) {
 bool ob_valid_utf8(const uint8_t *buf, size_t len) {
     size_t i = 0;
     while (i < len) {
+        /* Fast 8-byte SWAR skip over ASCII runs. */
+        while (i + 8u <= len) {
+            uint64_t w;
+            memcpy(&w, buf + i, sizeof(w));
+            if ((w & 0x8080808080808080ULL) != 0u) {
+                break;
+            }
+            i += 8u;
+        }
+        if (i >= len) {
+            break;
+        }
         uint8_t c = buf[i];
         if (c < 0x80u) {
             i += 1u;

@@ -9,17 +9,17 @@
       "results": [
         {
           "name": "OmniBuf Nano (C99)",
-          "nsPerOp": 777.9,
-          "opsPerSec": 1285472,
-          "wireBytes": 365,
+          "nsPerOp": 294.6,
+          "opsPerSec": 3394412,
+          "wireBytes": 358,
           "structBytes": 976,
           "highlight": true,
           "baseline": true
         },
         {
           "name": "nanopb (C99)",
-          "nsPerOp": 1417.6,
-          "opsPerSec": 705438,
+          "nsPerOp": 1781.4,
+          "opsPerSec": 561344,
           "wireBytes": 341,
           "structBytes": 976
         }
@@ -32,15 +32,15 @@
       "results": [
         {
           "name": "OmniBuf Nano (C99)",
-          "nsPerOp": 972.5,
-          "opsPerSec": 1028225,
+          "nsPerOp": 283.1,
+          "opsPerSec": 3532218,
           "highlight": true,
           "baseline": true
         },
         {
           "name": "nanopb (C99)",
-          "nsPerOp": 1194.4,
-          "opsPerSec": 837239
+          "nsPerOp": 1725.2,
+          "opsPerSec": 579656
         }
       ]
     }

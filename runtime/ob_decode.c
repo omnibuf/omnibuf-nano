@@ -1,5 +1,6 @@
 #include "ob_decode.h"
 #include "ob_varint.h"
+#include "ob_varint_inline.h"
 
 static bool buf_read_callback(ob_istream_t *stream, uint8_t *buf, size_t count) {
     const uint8_t *src = (const uint8_t *)stream->state;
@@ -69,10 +70,7 @@ static bool read_le32(ob_istream_t *stream, uint32_t *out) {
     if (!ob_read(stream, b, 4u)) {
         return false;
     }
-    *out = (uint32_t)b[0]
-         | ((uint32_t)b[1] << 8)
-         | ((uint32_t)b[2] << 16)
-         | ((uint32_t)b[3] << 24);
+    *out = ob_load_le32(b);
     return true;
 }
 
@@ -81,14 +79,7 @@ static bool read_le64(ob_istream_t *stream, uint64_t *out) {
     if (!ob_read(stream, b, 8u)) {
         return false;
     }
-    *out = (uint64_t)b[0]
-         | ((uint64_t)b[1] << 8)
-         | ((uint64_t)b[2] << 16)
-         | ((uint64_t)b[3] << 24)
-         | ((uint64_t)b[4] << 32)
-         | ((uint64_t)b[5] << 40)
-         | ((uint64_t)b[6] << 48)
-         | ((uint64_t)b[7] << 56);
+    *out = ob_load_le64(b);
     return true;
 }
 
@@ -477,7 +468,7 @@ static const ob_field_t *find_field(const ob_msgdesc_t *desc, uint16_t tag, uint
     return NULL;
 }
 
-static size_t repeated_elem_stride(const ob_field_t *field) {
+static inline size_t repeated_elem_stride(const ob_field_t *field) {
     if (field->wire_type == OB_WIRE_BYTES && (field->flags & OB_FLAG_FIXED_LEN) == 0u) {
         return OB_BYTES_STRIDE(field->data_size);
     }
@@ -543,7 +534,7 @@ static bool decode_payload(ob_istream_t *stream, const ob_field_t *field,
         if (!ob_varint_decode(stream, &raw)) {
             return false;
         }
-        int64_t v = ob_zigzag_decode(raw);
+        int64_t v = ob_zigzag_decode_inline(raw);
         if (field->data_size == 1u) {
             int8_t v8 = (int8_t)v;
             memcpy(ptr, &v8, sizeof(v8));
@@ -618,10 +609,8 @@ static bool decode_payload(ob_istream_t *stream, const ob_field_t *field,
             return false;
         }
         dst[slen] = '\0';
-        for (size_t i = 0; i < (size_t)slen; i++) {
-            if (dst[i] == '\0') {
-                OB_RETURN_ERROR(stream, "embedded NUL in string");
-            }
+        if (memchr(dst, 0, (size_t)slen) != NULL) {
+            OB_RETURN_ERROR(stream, "embedded NUL in string");
         }
         if (!ob_valid_utf8(dst, (size_t)slen)) {
             OB_RETURN_ERROR(stream, "invalid UTF-8 in string");
@@ -1108,6 +1097,752 @@ static bool decode_map_field(ob_istream_t *stream, const ob_field_t *field,
     return true;
 }
 
+#if OB_ENABLE_FAST_PATH
+/* ==========================================================================
+ * Buffer-stream fast path (keeps p/end in local registers, O(1) dense-tag
+ * lookup, already_zeroed skip, SWAR string copy+validate, specialized arrays).
+ * ========================================================================== */
+
+static inline unsigned int ob_ctz64(uint64_t x) {
+#if defined(__GNUC__) || defined(__clang__)
+    return (unsigned int)__builtin_ctzll(x);
+#else
+    unsigned int n = 0u;
+    while ((x & 1u) == 0u) {
+        x >>= 1;
+        n++;
+    }
+    return n;
+#endif
+}
+
+static bool decode_msg_buf(const uint8_t **pp, const uint8_t *end,
+                           const ob_msgdesc_t *desc, void *dst_struct,
+                           unsigned int depth, bool already_zeroed,
+                           const char **errmsg);
+
+static OB_COLD_NOINLINE bool skip_value_buf(const uint8_t **pp, const uint8_t *end,
+                                            uint8_t wt, unsigned int depth,
+                                            const char **errmsg) {
+    const uint8_t *p = *pp;
+    size_t rem = (p == end) ? 0u : (size_t)(end - p);
+    ob_istream_t tmp = ob_istream_from_buffer(p, rem);
+    if (!ob_skip_value_depth(&tmp, wt, false, depth)) {
+        *errmsg = tmp.errmsg;
+        return false;
+    }
+    *pp = (const uint8_t *)tmp.state;
+    return true;
+}
+
+OB_HOT_INLINE bool store_uint_field(void *ptr, uint16_t dsz, uint64_t v) {
+    if (dsz == 4u) {
+        uint32_t v32 = (uint32_t)v;
+        memcpy(ptr, &v32, sizeof(v32));
+    } else if (dsz == 8u) {
+        memcpy(ptr, &v, sizeof(v));
+    } else if (dsz == 2u) {
+        uint16_t v16 = (uint16_t)v;
+        memcpy(ptr, &v16, sizeof(v16));
+    } else if (dsz == 1u) {
+        uint8_t v8 = (uint8_t)v;
+        memcpy(ptr, &v8, sizeof(v8));
+    } else {
+        return false;
+    }
+    return true;
+}
+
+OB_HOT_INLINE bool store_sint_field(void *ptr, uint16_t dsz, int64_t v) {
+    if (dsz == 4u) {
+        int32_t v32 = (int32_t)v;
+        memcpy(ptr, &v32, sizeof(v32));
+    } else if (dsz == 8u) {
+        memcpy(ptr, &v, sizeof(v));
+    } else if (dsz == 2u) {
+        int16_t v16 = (int16_t)v;
+        memcpy(ptr, &v16, sizeof(v16));
+    } else if (dsz == 1u) {
+        int8_t v8 = (int8_t)v;
+        memcpy(ptr, &v8, sizeof(v8));
+    } else {
+        return false;
+    }
+    return true;
+}
+
+OB_HOT_INLINE bool decode_payload_buf(const uint8_t **pp, const uint8_t *end,
+                                      const ob_field_t *field, void *ptr,
+                                      unsigned int depth, bool sub_already_zeroed,
+                                      const char **errmsg) {
+    const uint8_t *p = *pp;
+    switch (field->wire_type) {
+    case OB_WIRE_UINT: {
+        uint64_t v = 0u;
+        p = ob_varint_decode_buf(p, end, &v, errmsg);
+        if (p == NULL) {
+            return false;
+        }
+        if (!store_uint_field(ptr, field->data_size, v)) {
+            *errmsg = "invalid integer field size";
+            return false;
+        }
+        *pp = p;
+        return true;
+    }
+
+    case OB_WIRE_SINT: {
+        uint64_t raw = 0u;
+        p = ob_varint_decode_buf(p, end, &raw, errmsg);
+        if (p == NULL) {
+            return false;
+        }
+        if (!store_sint_field(ptr, field->data_size, ob_zigzag_decode_inline(raw))) {
+            *errmsg = "invalid integer field size";
+            return false;
+        }
+        *pp = p;
+        return true;
+    }
+
+    case OB_WIRE_BOOL_FALSE: {
+        if ((size_t)(end - p) < 1u) {
+            *errmsg = "end-of-stream";
+            return false;
+        }
+        uint8_t b = *p++;
+        if (b > 1u) {
+            *errmsg = "invalid boolean value";
+            return false;
+        }
+        bool v = (b == 1u);
+        memcpy(ptr, &v, sizeof(v));
+        *pp = p;
+        return true;
+    }
+
+    case OB_WIRE_FIXED32:
+    case OB_WIRE_SFIXED32:
+    case OB_WIRE_FLOAT32: {
+        if (field->data_size != 4u) {
+            *errmsg = "invalid 32-bit field size";
+            return false;
+        }
+        if ((size_t)(end - p) < 4u) {
+            *errmsg = "end-of-stream";
+            return false;
+        }
+        uint32_t bits = ob_load_le32(p);
+        memcpy(ptr, &bits, sizeof(bits));
+        *pp = p + 4u;
+        return true;
+    }
+
+    case OB_WIRE_FIXED64:
+    case OB_WIRE_SFIXED64:
+    case OB_WIRE_FLOAT64: {
+        if (field->data_size != 8u) {
+            *errmsg = "invalid 64-bit field size";
+            return false;
+        }
+        if ((size_t)(end - p) < 8u) {
+            *errmsg = "end-of-stream";
+            return false;
+        }
+        uint64_t bits = ob_load_le64(p);
+        memcpy(ptr, &bits, sizeof(bits));
+        *pp = p + 8u;
+        return true;
+    }
+
+    case OB_WIRE_STRING: {
+        uint64_t slen = 0u;
+        p = ob_varint_decode_buf(p, end, &slen, errmsg);
+        if (p == NULL) {
+            return false;
+        }
+        if (field->data_size == 0u || slen >= (uint64_t)field->data_size) {
+            *errmsg = "string exceeds max_size";
+            return false;
+        }
+        if (slen > (uint64_t)(end - p)) {
+            *errmsg = "string length exceeds stream";
+            return false;
+        }
+        if (!ob_copy_validate_str((uint8_t *)ptr, p, (size_t)slen, errmsg)) {
+            return false;
+        }
+        *pp = (slen == 0u) ? p : (p + (size_t)slen);
+        return true;
+    }
+
+    case OB_WIRE_BYTES: {
+        uint64_t blen = 0u;
+        p = ob_varint_decode_buf(p, end, &blen, errmsg);
+        if (p == NULL) {
+            return false;
+        }
+        if (blen > (uint64_t)(end - p)) {
+            *errmsg = "bytes length exceeds stream";
+            return false;
+        }
+        if ((field->flags & OB_FLAG_FIXED_LEN) != 0u) {
+            if (blen != (uint64_t)field->data_size) {
+                *errmsg = "fixed_length bytes size mismatch";
+                return false;
+            }
+            if (blen > 0u) {
+                memcpy(ptr, p, (size_t)blen);
+                p += (size_t)blen;
+            }
+        } else {
+            if (blen > (uint64_t)field->data_size) {
+                *errmsg = "bytes exceeds max_size";
+                return false;
+            }
+            uint16_t sz = (uint16_t)blen;
+            memcpy(ptr, &sz, sizeof(sz));
+            if (blen > 0u) {
+                memcpy((uint8_t *)ptr + sizeof(uint16_t), p, (size_t)blen);
+                p += (size_t)blen;
+            }
+        }
+        *pp = p;
+        return true;
+    }
+
+    case OB_WIRE_SUBMSG: {
+        if (field->submsg == NULL) {
+            *errmsg = "missing submsg descriptor";
+            return false;
+        }
+        uint64_t sub_len = 0u;
+        p = ob_varint_decode_buf(p, end, &sub_len, errmsg);
+        if (p == NULL) {
+            return false;
+        }
+        if (sub_len > (uint64_t)(end - p)) {
+            *errmsg = "submessage length exceeds stream";
+            return false;
+        }
+        const uint8_t *sub_end = (sub_len == 0u) ? p : (p + (size_t)sub_len);
+        if (!decode_msg_buf(&p, sub_end, field->submsg, ptr, depth + 1u,
+                            sub_already_zeroed, errmsg)) {
+            return false;
+        }
+        if (p != sub_end) {
+            *errmsg = "submessage trailing bytes";
+            return false;
+        }
+        *pp = p;
+        return true;
+    }
+
+    default:
+        *errmsg = "unsupported wire type";
+        return false;
+    }
+}
+
+static bool decode_array_buf(const uint8_t **pp, const uint8_t *end,
+                             const ob_field_t *field, uint8_t *base,
+                             unsigned int depth, bool already_zeroed,
+                             const char **errmsg) {
+    if (depth + 1u > OB_MAX_DEPTH) {
+        *errmsg = "max nesting depth exceeded";
+        return false;
+    }
+    const uint8_t *p = *pp;
+    uint64_t body_len = 0u;
+    p = ob_varint_decode_buf(p, end, &body_len, errmsg);
+    if (p == NULL) {
+        return false;
+    }
+    if (body_len < 2u || body_len > (uint64_t)(end - p)) {
+        *errmsg = "invalid array length";
+        return false;
+    }
+
+    const uint8_t *sub_end = p + (size_t)body_len;
+    uint8_t elem_wt = *p++;
+    if (elem_wt != field->wire_type) {
+        *errmsg = "array element wire type mismatch";
+        return false;
+    }
+
+    uint64_t count = 0u;
+    p = ob_varint_decode_buf(p, sub_end, &count, errmsg);
+    if (p == NULL) {
+        return false;
+    }
+
+    size_t sub_rem = (size_t)(sub_end - p);
+    size_t width = 0u;
+    switch (elem_wt) {
+    case OB_WIRE_BOOL_FALSE:
+        width = 1u;
+        break;
+    case OB_WIRE_FIXED32:
+    case OB_WIRE_SFIXED32:
+    case OB_WIRE_FLOAT32:
+        width = 4u;
+        break;
+    case OB_WIRE_FIXED64:
+    case OB_WIRE_SFIXED64:
+    case OB_WIRE_FLOAT64:
+        width = 8u;
+        break;
+    default:
+        break;
+    }
+    if (width > 0u) {
+        if ((sub_rem % width) != 0u || count != (uint64_t)(sub_rem / width)) {
+            *errmsg = "array count does not match body size";
+            return false;
+        }
+    } else if ((count == 0u && sub_rem != 0u) || count > (uint64_t)sub_rem) {
+        *errmsg = "array count exceeds body size";
+        return false;
+    }
+
+    bool fixed_len = ((field->flags & OB_FLAG_FIXED_LEN) != 0u);
+    uint16_t start_idx = 0u;
+    if (fixed_len) {
+        if (count != (uint64_t)field->array_size) {
+            *errmsg = "fixed_length array count mismatch";
+            return false;
+        }
+    } else {
+        memcpy(&start_idx, base + field->size_offset, sizeof(start_idx));
+        if (start_idx > field->array_size || count > (uint64_t)(field->array_size - start_idx)) {
+            *errmsg = "array count exceeds max_count";
+            return false;
+        }
+    }
+
+    size_t stride = repeated_elem_stride(field);
+    uint8_t *elem_base = base + field->data_offset + ((size_t)start_idx * stride);
+
+    if (elem_wt == OB_WIRE_UINT) {
+        uint16_t dsz = field->data_size;
+        if (dsz == 4u) {
+            for (uint64_t i = 0u; i < count; i++) {
+                uint64_t v = 0u;
+                p = ob_varint_decode_buf(p, sub_end, &v, errmsg);
+                if (p == NULL) {
+                    return false;
+                }
+                uint32_t v32 = (uint32_t)v;
+                memcpy(elem_base + ((size_t)i * 4u), &v32, sizeof(v32));
+            }
+        } else {
+            uint8_t *dst_elem = elem_base;
+            for (uint64_t i = 0u; i < count; i++, dst_elem += stride) {
+                uint64_t v = 0u;
+                p = ob_varint_decode_buf(p, sub_end, &v, errmsg);
+                if (p == NULL) {
+                    return false;
+                }
+                if (!store_uint_field(dst_elem, dsz, v)) {
+                    *errmsg = "invalid integer field size";
+                    return false;
+                }
+            }
+        }
+    } else if (elem_wt == OB_WIRE_SINT) {
+        uint16_t dsz = field->data_size;
+        uint8_t *dst_elem = elem_base;
+        for (uint64_t i = 0u; i < count; i++, dst_elem += stride) {
+            uint64_t raw = 0u;
+            p = ob_varint_decode_buf(p, sub_end, &raw, errmsg);
+            if (p == NULL) {
+                return false;
+            }
+            if (!store_sint_field(dst_elem, dsz, ob_zigzag_decode_inline(raw))) {
+                *errmsg = "invalid integer field size";
+                return false;
+            }
+        }
+    } else if (elem_wt == OB_WIRE_STRING) {
+        uint16_t max_sz = field->data_size;
+        uint8_t *dst_elem = elem_base;
+        for (uint64_t i = 0u; i < count; i++, dst_elem += stride) {
+            uint64_t slen = 0u;
+            p = ob_varint_decode_buf(p, sub_end, &slen, errmsg);
+            if (p == NULL) {
+                return false;
+            }
+            if (max_sz == 0u || slen >= (uint64_t)max_sz) {
+                *errmsg = "string exceeds max_size";
+                return false;
+            }
+            if (slen > (uint64_t)(sub_end - p)) {
+                *errmsg = "string length exceeds stream";
+                return false;
+            }
+            if (!ob_copy_validate_str(dst_elem, p, (size_t)slen, errmsg)) {
+                return false;
+            }
+            if (slen > 0u) {
+                p += (size_t)slen;
+            }
+        }
+    } else if (elem_wt == OB_WIRE_SUBMSG) {
+        if (count > 0u && field->submsg == NULL) {
+            *errmsg = "missing submsg descriptor";
+            return false;
+        }
+        const ob_msgdesc_t *subdesc = field->submsg;
+        bool elem_zeroed = already_zeroed && !fixed_len;
+        bool sub_already_zeroed = (subdesc != NULL && subdesc->init_defaults == NULL);
+        uint8_t *dst_elem = elem_base;
+        for (uint64_t i = 0u; i < count; i++, dst_elem += stride) {
+            uint64_t sub_len = 0u;
+            p = ob_varint_decode_buf(p, sub_end, &sub_len, errmsg);
+            if (p == NULL) {
+                return false;
+            }
+            if (sub_len > (uint64_t)(sub_end - p)) {
+                *errmsg = "submessage length exceeds stream";
+                return false;
+            }
+            if (!elem_zeroed) {
+                ob_msg_init(subdesc, dst_elem);
+            } else if (subdesc->init_defaults != NULL) {
+                subdesc->init_defaults(dst_elem);
+            }
+            const uint8_t *item_end = (sub_len == 0u) ? p : (p + (size_t)sub_len);
+            if (!decode_msg_buf(&p, item_end, subdesc, dst_elem, depth + 2u,
+                                sub_already_zeroed, errmsg)) {
+                return false;
+            }
+            if (p != item_end) {
+                *errmsg = "submessage trailing bytes";
+                return false;
+            }
+        }
+    } else if (width == 4u || width == 8u) {
+        if (count > 0u && field->data_size != width) {
+            *errmsg = (width == 4u) ? "invalid 32-bit field size" : "invalid 64-bit field size";
+            return false;
+        }
+        size_t total = (size_t)count * width;
+        if (total > 0u) {
+#if OB_LITTLE_ENDIAN
+            memcpy(elem_base, p, total);
+            p += total;
+#else
+            if (width == 4u) {
+                for (uint64_t i = 0u; i < count; i++) {
+                    uint32_t bits = ob_load_le32(p);
+                    memcpy(elem_base + ((size_t)i * 4u), &bits, 4u);
+                    p += 4u;
+                }
+            } else {
+                for (uint64_t i = 0u; i < count; i++) {
+                    uint64_t bits = ob_load_le64(p);
+                    memcpy(elem_base + ((size_t)i * 8u), &bits, 8u);
+                    p += 8u;
+                }
+            }
+#endif
+        }
+    } else if (elem_wt == OB_WIRE_BOOL_FALSE) {
+        for (uint64_t i = 0u; i < count; i++) {
+            uint8_t b = *p++;
+            if (b > 1u) {
+                *errmsg = "invalid boolean value";
+                return false;
+            }
+            bool v = (b == 1u);
+            memcpy(elem_base + ((size_t)i * stride), &v, sizeof(v));
+        }
+    } else if (elem_wt == OB_WIRE_BYTES) {
+        uint8_t *dst_elem = elem_base;
+        for (uint64_t i = 0u; i < count; i++, dst_elem += stride) {
+            uint64_t blen = 0u;
+            p = ob_varint_decode_buf(p, sub_end, &blen, errmsg);
+            if (p == NULL) {
+                return false;
+            }
+            if (blen > (uint64_t)(sub_end - p)) {
+                *errmsg = "bytes length exceeds stream";
+                return false;
+            }
+            if ((field->flags & OB_FLAG_FIXED_LEN) != 0u) {
+                if (blen != (uint64_t)field->data_size) {
+                    *errmsg = "fixed_length bytes size mismatch";
+                    return false;
+                }
+                if (blen > 0u) {
+                    memcpy(dst_elem, p, (size_t)blen);
+                    p += (size_t)blen;
+                }
+            } else {
+                if (blen > (uint64_t)field->data_size) {
+                    *errmsg = "bytes exceeds max_size";
+                    return false;
+                }
+                uint16_t sz = (uint16_t)blen;
+                memcpy(dst_elem, &sz, sizeof(sz));
+                if (blen > 0u) {
+                    memcpy(dst_elem + sizeof(uint16_t), p, (size_t)blen);
+                    p += (size_t)blen;
+                }
+            }
+        }
+    } else {
+        *errmsg = "unsupported wire type";
+        return false;
+    }
+
+    if (p != sub_end) {
+        *errmsg = "array trailing bytes";
+        return false;
+    }
+    if (!fixed_len) {
+        uint16_t new_count = (uint16_t)(start_idx + count);
+        memcpy(base + field->size_offset, &new_count, sizeof(new_count));
+    }
+    *pp = p;
+    return true;
+}
+
+static OB_COLD_NOINLINE bool decode_msg_buf_large(const uint8_t **pp, const uint8_t *end,
+                                                  const ob_msgdesc_t *desc, void *dst_struct,
+                                                  unsigned int depth, const char **errmsg) {
+    const uint8_t *p = *pp;
+    size_t rem = (p == end) ? 0u : (size_t)(end - p);
+    ob_istream_t tmp = ob_istream_from_buffer(p, rem);
+    if (!decode_msg_depth(&tmp, desc, dst_struct, depth)) {
+        *errmsg = tmp.errmsg;
+        return false;
+    }
+    *pp = (const uint8_t *)tmp.state;
+    return true;
+}
+
+static bool decode_msg_buf(const uint8_t **pp, const uint8_t *end,
+                           const ob_msgdesc_t *desc, void *dst_struct,
+                           unsigned int depth, bool already_zeroed,
+                           const char **errmsg) {
+    if (depth > OB_MAX_DEPTH) {
+        *errmsg = "max nesting depth exceeded";
+        return false;
+    }
+
+    uint16_t field_count = desc->field_count;
+    if (field_count > 64u) {
+        return decode_msg_buf_large(pp, end, desc, dst_struct, depth, errmsg);
+    }
+
+    const uint8_t *p = *pp;
+    uint8_t *base = (uint8_t *)dst_struct;
+    const ob_field_t *fields = desc->fields;
+    uint64_t seen_mask = 0u;
+
+    while (p < end) {
+        uint64_t raw_tag;
+        uint8_t b0 = p[0];
+        if ((b0 & 1u) != 0u) {
+            raw_tag = (uint64_t)(b0 >> 1);
+            p += 1u;
+        } else if ((b0 & 2u) != 0u && (size_t)(end - p) >= 2u) {
+            raw_tag = (uint64_t)(ob_load_le16(p) >> 2);
+            p += 2u;
+        } else {
+            p = ob_varint_decode_buf(p, end, &raw_tag, errmsg);
+            if (p == NULL) {
+                return false;
+            }
+        }
+
+        uint64_t fnum = raw_tag >> 4;
+        uint8_t wt = (uint8_t)(raw_tag & 0x0Fu);
+
+        if (fnum > OB_MAX_FIELD_NUM) {
+            *errmsg = "invalid field number";
+            return false;
+        }
+
+        /* Validate and skip Field #0 (SchemaMeta). */
+        if (fnum == 0u) {
+            if (wt != OB_WIRE_SUBMSG) {
+                *errmsg = "invalid Field #0 wire type";
+                return false;
+            }
+            uint64_t f0_len = 0u;
+            p = ob_varint_decode_buf(p, end, &f0_len, errmsg);
+            if (p == NULL || f0_len > (uint64_t)(end - p)) {
+                if (*errmsg == NULL) {
+                    *errmsg = "Field #0 length exceeds stream";
+                }
+                return false;
+            }
+            ob_istream_t tmp = ob_istream_from_buffer(p, (size_t)f0_len);
+            if (!ob_skip_submsg_stream(&tmp, (size_t)f0_len, true, depth + 1u)) {
+                *errmsg = tmp.errmsg;
+                return false;
+            }
+            p = (const uint8_t *)tmp.state;
+            continue;
+        }
+
+        /* O(1) dense-tag fast check before falling back to binary search. */
+        const ob_field_t *field = NULL;
+        uint16_t field_idx = 0u;
+        if (fnum <= (uint64_t)field_count && fields[fnum - 1u].tag == (uint16_t)fnum) {
+            field_idx = (uint16_t)(fnum - 1u);
+            field = &fields[field_idx];
+        } else if (fnum <= UINT16_MAX) {
+            field = find_field(desc, (uint16_t)fnum, &field_idx);
+        }
+
+        if (field == NULL) {
+            if (!skip_value_buf(&p, end, wt, depth, errmsg)) {
+                return false;
+            }
+            continue;
+        }
+
+        uint8_t flags = field->flags;
+
+        if ((flags & (OB_FLAG_REPEATED | OB_FLAG_MAP)) != 0u) {
+            if ((flags & OB_FLAG_REPEATED) != 0u) {
+                if (wt != OB_WIRE_ARRAY) {
+                    if (!skip_value_buf(&p, end, wt, depth, errmsg)) {
+                        return false;
+                    }
+                    continue;
+                }
+                if (!decode_array_buf(&p, end, field, base, depth, already_zeroed, errmsg)) {
+                    return false;
+                }
+            } else {
+                if (wt != OB_WIRE_MAP) {
+                    if (!skip_value_buf(&p, end, wt, depth, errmsg)) {
+                        return false;
+                    }
+                    continue;
+                }
+                size_t rem = (p == end) ? 0u : (size_t)(end - p);
+                ob_istream_t tmp = ob_istream_from_buffer(p, rem);
+                if (!decode_map_field(&tmp, field, base, depth)) {
+                    *errmsg = tmp.errmsg;
+                    return false;
+                }
+                p = (const uint8_t *)tmp.state;
+            }
+            seen_mask |= (1ULL << field_idx);
+            continue;
+        }
+
+        /* Singular / Optional / Required / Oneof */
+        if (field->wire_type == OB_WIRE_BOOL_FALSE) {
+            if (wt != OB_WIRE_BOOL_FALSE && wt != OB_WIRE_BOOL_TRUE) {
+                if (!skip_value_buf(&p, end, wt, depth, errmsg)) {
+                    return false;
+                }
+                continue;
+            }
+            bool bval = (wt == OB_WIRE_BOOL_TRUE);
+            if ((flags & OB_FLAG_ONEOF) != 0u) {
+                uint16_t tag16 = field->tag;
+                memcpy(base + field->size_offset, &tag16, sizeof(tag16));
+            } else if ((flags & OB_FLAG_OPTIONAL) != 0u) {
+                bool has_val = true;
+                memcpy(base + field->size_offset, &has_val, sizeof(has_val));
+            }
+            memcpy(base + field->data_offset, &bval, sizeof(bval));
+            seen_mask |= (1ULL << field_idx);
+            continue;
+        }
+
+        if (wt != field->wire_type) {
+            if (!skip_value_buf(&p, end, wt, depth, errmsg)) {
+                return false;
+            }
+            continue;
+        }
+
+        uint8_t *dst_ptr = base + field->data_offset;
+        bool sub_already_zeroed = false;
+        if (flags != OB_FLAG_SINGULAR) {
+            if ((flags & OB_FLAG_ONEOF) != 0u) {
+                uint16_t prev_which = 0u;
+                memcpy(&prev_which, base + field->size_offset, sizeof(prev_which));
+                if (prev_which != field->tag) {
+                    if (prev_which == 0u && already_zeroed) {
+                        if (field->wire_type == OB_WIRE_SUBMSG && field->submsg != NULL) {
+                            if (field->submsg->init_defaults != NULL) {
+                                field->submsg->init_defaults(dst_ptr);
+                            } else {
+                                sub_already_zeroed = true;
+                            }
+                        }
+                    } else {
+                        init_field_value(field, dst_ptr);
+                        sub_already_zeroed = (field->wire_type == OB_WIRE_SUBMSG &&
+                                              field->submsg != NULL &&
+                                              field->submsg->init_defaults == NULL);
+                    }
+                }
+                uint16_t tag16 = field->tag;
+                memcpy(base + field->size_offset, &tag16, sizeof(tag16));
+            } else if ((flags & OB_FLAG_OPTIONAL) != 0u) {
+                bool prev_has = false;
+                memcpy(&prev_has, base + field->size_offset, sizeof(prev_has));
+                if (!prev_has && field->wire_type == OB_WIRE_SUBMSG && field->submsg != NULL) {
+                    if (already_zeroed) {
+                        if (field->submsg->init_defaults != NULL) {
+                            field->submsg->init_defaults(dst_ptr);
+                        } else {
+                            sub_already_zeroed = true;
+                        }
+                    } else {
+                        ob_msg_init(field->submsg, dst_ptr);
+                        sub_already_zeroed = (field->submsg->init_defaults == NULL);
+                    }
+                }
+                bool has_val = true;
+                memcpy(base + field->size_offset, &has_val, sizeof(has_val));
+            } else if (field->wire_type == OB_WIRE_SUBMSG && already_zeroed &&
+                       field->submsg != NULL && field->submsg->init_defaults == NULL &&
+                       (seen_mask & (1ULL << field_idx)) == 0u) {
+                sub_already_zeroed = true;
+            }
+        } else if (field->wire_type == OB_WIRE_SUBMSG && already_zeroed &&
+                   field->submsg != NULL && field->submsg->init_defaults == NULL &&
+                   (seen_mask & (1ULL << field_idx)) == 0u) {
+            sub_already_zeroed = true;
+        }
+
+        if (!decode_payload_buf(&p, end, field, dst_ptr, depth, sub_already_zeroed, errmsg)) {
+            return false;
+        }
+        seen_mask |= (1ULL << field_idx);
+    }
+
+    uint64_t all_mask = (field_count == 64u) ? UINT64_MAX : ((1ULL << field_count) - 1ULL);
+    uint64_t missing = all_mask & ~seen_mask;
+    while (missing != 0u) {
+        unsigned int idx = ob_ctz64(missing);
+        missing &= (missing - 1u);
+        if ((fields[idx].flags & OB_FLAG_REQUIRED) != 0u) {
+            *errmsg = "missing required field";
+            return false;
+        }
+    }
+
+    *pp = p;
+    return true;
+}
+#endif /* OB_ENABLE_FAST_PATH */
+
+/* ==========================================================================
+ * Streaming callback path (custom ob_istream_t callbacks).
+ * ========================================================================== */
+
 static bool decode_msg_depth(ob_istream_t *stream, const ob_msgdesc_t *desc,
                              void *dst_struct, unsigned int depth) {
     if (depth > OB_MAX_DEPTH) {
@@ -1161,7 +1896,10 @@ static bool decode_msg_depth(ob_istream_t *stream, const ob_msgdesc_t *desc,
 
         const ob_field_t *field = NULL;
         uint16_t field_idx = 0;
-        if (fnum <= UINT16_MAX) {
+        if (fnum <= (uint64_t)desc->field_count && desc->fields[fnum - 1u].tag == (uint16_t)fnum) {
+            field_idx = (uint16_t)(fnum - 1u);
+            field = &desc->fields[field_idx];
+        } else if (fnum <= UINT16_MAX) {
             field = find_field(desc, (uint16_t)fnum, &field_idx);
         }
 
@@ -1274,6 +2012,29 @@ static bool decode_msg_depth(ob_istream_t *stream, const ob_msgdesc_t *desc,
     return true;
 }
 
+static bool decode_entry(ob_istream_t *stream, const ob_msgdesc_t *desc,
+                         void *dst_struct, bool already_zeroed) {
+#if OB_ENABLE_FAST_PATH
+    if (stream->callback == buf_read_callback) {
+        const uint8_t *start = (const uint8_t *)stream->state;
+        const uint8_t *p = start;
+        const uint8_t *end = (stream->bytes_left == 0u) ? start : (start + stream->bytes_left);
+        const char *errmsg = NULL;
+        if (!decode_msg_buf(&p, end, desc, dst_struct, 0u, already_zeroed, &errmsg)) {
+            stream->errmsg = errmsg;
+            return false;
+        }
+        size_t consumed = (p == start) ? 0u : (size_t)(p - start);
+        stream->state = (void *)p;
+        stream->bytes_left -= consumed;
+        return true;
+    }
+#else
+    (void)already_zeroed;
+#endif
+    return decode_msg_depth(stream, desc, dst_struct, 0u);
+}
+
 bool ob_decode_noinit(ob_istream_t *stream, const ob_msgdesc_t *desc, void *dst_struct) {
     if (stream == NULL || desc == NULL || dst_struct == NULL) {
         if (stream != NULL) {
@@ -1281,7 +2042,7 @@ bool ob_decode_noinit(ob_istream_t *stream, const ob_msgdesc_t *desc, void *dst_
         }
         return false;
     }
-    return decode_msg_depth(stream, desc, dst_struct, 0u);
+    return decode_entry(stream, desc, dst_struct, false);
 }
 
 bool ob_decode(ob_istream_t *stream, const ob_msgdesc_t *desc, void *dst_struct) {
@@ -1292,5 +2053,5 @@ bool ob_decode(ob_istream_t *stream, const ob_msgdesc_t *desc, void *dst_struct)
         return false;
     }
     ob_msg_init(desc, dst_struct);
-    return decode_msg_depth(stream, desc, dst_struct, 0u);
+    return decode_entry(stream, desc, dst_struct, desc->init_defaults == NULL);
 }

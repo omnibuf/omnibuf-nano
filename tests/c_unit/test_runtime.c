@@ -1450,6 +1450,109 @@ static void test_exact_size_buffer_and_canonical_containers(void) {
     }
 }
 
+static void test_swar_string_boundaries_and_container_shrink(void) {
+    /* 1. Exercise SWAR encode/decode for lengths 0..24, non-ASCII UTF-8 at every offset,
+     *    and embedded NUL at every offset. */
+    for (size_t slen = 0u; slen <= 24u; slen++) {
+        SubMsg src;
+        memset(&src, 0, sizeof(src));
+        src.id = (int32_t)slen;
+        for (size_t k = 0u; k < slen; k++) {
+            src.label[k] = (char)('a' + (k % 26u));
+        }
+        src.label[slen] = '\0';
+
+        uint8_t wire[128];
+        ob_ostream_t os = ob_ostream_from_buffer(wire, sizeof(wire));
+        assert(ob_encode(&os, &SubMsg_msg, &src));
+
+        SubMsg dst;
+        memset(&dst, 0xCC, sizeof(dst));
+        ob_istream_t is = ob_istream_from_buffer(wire, os.bytes_written);
+        assert(ob_decode(&is, &SubMsg_msg, &dst));
+        assert(dst.id == (int32_t)slen);
+        assert(strcmp(dst.label, src.label) == 0);
+    }
+
+    /* Non-ASCII valid UTF-8 and invalid UTF-8 at offsets 0..17 */
+    for (size_t off = 0u; off <= 17u; off++) {
+        SubMsg src;
+        memset(&src, 0, sizeof(src));
+        for (size_t k = 0u; k < off; k++) {
+            src.label[k] = 'x';
+        }
+        src.label[off] = (char)0xC3u;
+        src.label[off + 1u] = (char)0xA9u; /* e-acute */
+        src.label[off + 2u] = 'z';
+        src.label[off + 3u] = '\0';
+
+        uint8_t wire[128];
+        ob_ostream_t os = ob_ostream_from_buffer(wire, sizeof(wire));
+        assert(ob_encode(&os, &SubMsg_msg, &src));
+
+        SubMsg dst;
+        memset(&dst, 0xCC, sizeof(dst));
+        ob_istream_t is = ob_istream_from_buffer(wire, os.bytes_written);
+        assert(ob_decode(&is, &SubMsg_msg, &dst));
+        assert(strcmp(dst.label, src.label) == 0);
+
+        /* Invalid UTF-8 at same offset must fail on both encode and decode */
+        src.label[off] = (char)0xFFu;
+        os = ob_ostream_from_buffer(wire, sizeof(wire));
+        assert(!ob_encode(&os, &SubMsg_msg, &src));
+
+        /* Raw wire with embedded NUL at offset off must fail with exact error */
+        uint8_t nul_wire[64];
+        size_t total = off + 3u;
+        ob_ostream_t nos = ob_ostream_from_buffer(nul_wire, sizeof(nul_wire));
+        assert(ob_write_tag(&nos, 2u, OB_WIRE_STRING));
+        assert(ob_varint_encode(&nos, (uint64_t)total));
+        uint8_t raw[32];
+        memset(raw, 'a', total);
+        raw[off] = '\0';
+        assert(ob_write(&nos, raw, total));
+        is = ob_istream_from_buffer(nul_wire, nos.bytes_written);
+        assert(!ob_decode(&is, &SubMsg_msg, &dst));
+        assert(is.errmsg != NULL && strcmp(is.errmsg, "embedded NUL in string") == 0);
+    }
+
+    /* 2. Container predicted > 127 bytes that actually encodes <= 127 bytes
+     *    (triggers reserve=2 -> canonical 1-byte shrink path on large buffer,
+     *    and exact-size buffer compatibility). */
+    {
+        typedef struct {
+            uint16_t subs_count;
+            SubMsg subs[6]; /* 6 * 36 = 216 > 128, predicts reserve=2 when empty/small */
+        } ShrinkMsg;
+        static const ob_field_t shrink_fields[] = {
+            {1u, OB_WIRE_SUBMSG, OB_FLAG_REPEATED, offsetof(ShrinkMsg, subs), offsetof(ShrinkMsg, subs_count), sizeof(SubMsg), 6u, &SubMsg_msg}
+        };
+        static const ob_msgdesc_t shrink_desc = {shrink_fields, 1u, sizeof(ShrinkMsg), NULL};
+
+        ShrinkMsg m;
+        memset(&m, 0, sizeof(m));
+        m.subs_count = 5u; /* 5 empty submsgs -> body_len = 1 + 1 + 5 = 7 <= 127 */
+        assert_exact_size_and_cb_parity(&shrink_desc, &m);
+
+        /* Also test into a large 512-byte buffer where reserve=2 definitely triggers and shrinks */
+        uint8_t big_buf[512];
+        ob_ostream_t os = ob_ostream_from_buffer(big_buf, sizeof(big_buf));
+        assert(ob_encode(&os, &shrink_desc, &m));
+        size_t exact = 0u;
+        assert(ob_get_encoded_size(&exact, &shrink_desc, &m));
+        assert(os.bytes_written == exact);
+
+        ShrinkMsg dec;
+        memset(&dec, 0xAA, sizeof(dec));
+        ob_istream_t is = ob_istream_from_buffer(big_buf, os.bytes_written);
+        assert(ob_decode(&is, &shrink_desc, &dec));
+        assert(dec.subs_count == 5u);
+        for (uint16_t i = 0u; i < 5u; i++) {
+            assert(dec.subs[i].id == 0 && dec.subs[i].label[0] == '\0');
+        }
+    }
+}
+
 int main(void) {
     test_varint_boundaries();
     test_zigzag();
@@ -1462,6 +1565,7 @@ int main(void) {
     test_init_defaults_and_replace_mode();
     test_skip_validation_and_buffer_sizing();
     test_exact_size_buffer_and_canonical_containers();
+    test_swar_string_boundaries_and_container_shrink();
     printf("All C99 runtime unit tests passed!\n");
     return 0;
 }

@@ -28,6 +28,12 @@
 #define OB_COLD_NOINLINE
 #endif
 
+#if defined(__GNUC__) || defined(__clang__)
+#define OB_MAYBE_UNUSED __attribute__((unused))
+#else
+#define OB_MAYBE_UNUSED
+#endif
+
 static inline uint16_t ob_load_le16(const uint8_t *p) {
 #if OB_LITTLE_ENDIAN
     uint16_t v;
@@ -257,8 +263,8 @@ static inline uint64_t ob_swar_non_ascii_or_nul(uint64_t w) {
 }
 
 /* Cold fallback for non-ASCII or embedded-NUL WireString decode. */
-static OB_COLD_NOINLINE inline bool ob_validate_str_slow(const uint8_t *dst, size_t slen,
-                                                         const char **errmsg) {
+static OB_COLD_NOINLINE OB_MAYBE_UNUSED bool ob_validate_str_slow(const uint8_t *dst, size_t slen,
+                                                                  const char **errmsg) {
     if (memchr(dst, 0, slen) != NULL) {
         *errmsg = "embedded NUL in string";
         return false;
